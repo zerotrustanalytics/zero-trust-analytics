@@ -9,6 +9,8 @@ import { format, subDays } from 'date-fns'
 import { useSiteContext } from '@/components/dashboard/SiteContext'
 import { ShareModal } from '@/components/dashboard/ShareModal'
 import { chart } from '@/lib/chart-theme'
+import { LiveNow, SiteRecordsCard, type LiveData } from '@/components/dashboard/LiveNow'
+import { countryFlag, countryName } from '@/lib/countries'
 
 // Types
 interface Summary {
@@ -71,8 +73,7 @@ interface Site {
   name?: string
 }
 
-interface RealtimeData {
-  activeVisitors: number
+interface RealtimeData extends LiveData {
   pageviewsLast5Min: number
 }
 
@@ -609,6 +610,8 @@ const DEVICE_ICONS: Record<string, JSX.Element> = {
   ),
 }
 
+const LOCATIONS_SHOWN = 10
+
 export default function SiteDetailsPage() {
   const params = useParams()
   const siteId = params.siteId as string
@@ -631,6 +634,7 @@ export default function SiteDetailsPage() {
   const [showShareModal, setShowShareModal] = useState(false)
   const [drilldownSource, setDrilldownSource] = useState<string | null>(null)
   const [locationTab, setLocationTab] = useState<'countries' | 'regions' | 'cities'>('countries')
+  const [locationsShowAll, setLocationsShowAll] = useState(false)
   const [techTab, setTechTab] = useState<'browsers' | 'os' | 'devices'>('browsers')
   const [annotations, setAnnotations] = useState<Array<{ id: string; title: string; date: string; category: string }>>([])
 
@@ -823,6 +827,9 @@ export default function SiteDetailsPage() {
 
   // Get UTM mediums for better channel detection
   const utmMediums = stats?.utm?.mediums || []
+  const locationRows: DataItem[] =
+    (locationTab === 'countries' ? stats?.countriesList : locationTab === 'regions' ? stats?.regions : stats?.cities) || []
+
   const getMediumForSource = (sourceName: string) => {
     const matchingMedium = utmMediums.find(m =>
       sourceName.toLowerCase().includes(m.name.toLowerCase()) ||
@@ -935,6 +942,16 @@ export default function SiteDetailsPage() {
           change={calcChange(stats?.summary?.sessions || 0, prevStats?.summary?.sessions || 0)}
         />
       </div>
+
+      {/* Right now + all-time records */}
+      {realtime && (
+        <div className={`grid gap-6 ${realtime.records ? 'lg:grid-cols-3' : ''}`}>
+          <div className={realtime.records ? 'lg:col-span-2' : ''}>
+            <LiveNow data={realtime} />
+          </div>
+          {realtime.records && <SiteRecordsCard records={realtime.records} activeVisitors={realtime.activeVisitors} />}
+        </div>
+      )}
 
       {/* Traffic Overview Chart */}
       <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-5">
@@ -1243,7 +1260,7 @@ export default function SiteDetailsPage() {
           {['countries', 'regions', 'cities'].map(tab => (
             <button
               key={tab}
-              onClick={() => setLocationTab(tab as 'countries' | 'regions' | 'cities')}
+              onClick={() => { setLocationTab(tab as 'countries' | 'regions' | 'cities'); setLocationsShowAll(false) }}
               className={`pb-2 text-sm font-medium border-b-2 transition ${
                 locationTab === tab
                   ? 'border-primary text-primary'
@@ -1263,17 +1280,35 @@ export default function SiteDetailsPage() {
             </tr>
           </thead>
           <tbody>
-            {(locationTab === 'countries' ? stats?.countriesList : locationTab === 'regions' ? stats?.regions : stats?.cities)?.slice(0, 5).map((item, i) => (
+            {locationRows.slice(0, locationsShowAll ? undefined : LOCATIONS_SHOWN).map((item, i) => (
               <tr key={i} className="border-b border-gray-50 dark:border-gray-700/50 last:border-0">
-                <td className="py-2">{item.name || 'Unknown'}</td>
+                <td className="py-2">
+                  {locationTab === 'countries' ? (
+                    <span className="inline-flex items-center gap-2">
+                      <span className="w-5 text-center" aria-hidden="true">{countryFlag(item.name)}</span>
+                      <span>{countryName(item.name)}</span>
+                    </span>
+                  ) : (item.name || 'Unknown')}
+                </td>
                 <td className="py-2 text-right">{item.visitors.toLocaleString()}</td>
                 <td className="py-2 text-right text-muted-foreground">
                   {((item.visitors / (stats?.summary?.unique_visitors || 1)) * 100).toFixed(1)}%
                 </td>
               </tr>
-            )) || <tr><td colSpan={3} className="py-4 text-center text-muted-foreground">No data</td></tr>}
+            ))}
+            {locationRows.length === 0 && <tr><td colSpan={3} className="py-4 text-center text-muted-foreground">No data</td></tr>}
           </tbody>
         </table>
+        {locationRows.length > LOCATIONS_SHOWN && (
+          <div className="mt-4 text-center">
+            <button
+              onClick={() => setLocationsShowAll(v => !v)}
+              className="px-4 py-2 text-sm text-primary hover:bg-primary/5 rounded-lg transition"
+            >
+              {locationsShowAll ? 'Show top 10' : `Show all ${locationRows.length} ${locationTab}`}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Technology Section */}

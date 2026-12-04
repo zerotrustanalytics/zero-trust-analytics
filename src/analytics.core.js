@@ -114,6 +114,18 @@
     });
   };
 
+  // Event properties as a label: "os: mac, from: /".
+  function describeProps(properties) {
+    var parts = [];
+    for (var key in properties) {
+      if (!Object.prototype.hasOwnProperty.call(properties, key)) continue;
+      if (/^(category|label|value|amount|path)$/.test(key)) continue;
+      var v = properties[key];
+      if ((typeof v === 'string' && v) || typeof v === 'number' || typeof v === 'boolean') parts.push(key + ': ' + v);
+    }
+    return parts.length ? parts.join(', ') : null;
+  }
+
   // Records `category`, `label` and `value` (or `amount`). `path` replaces the
   // current page's path, for pages whose address shouldn't go with the event.
   ZTA.track = function(eventName, properties) {
@@ -129,6 +141,18 @@
   };
 
   ZTA.trackEvent = function(category, action, label, value) {
+    // trackEvent('download', { os: 'mac' }) means track('download', { os: 'mac' }).
+    // Properties without a label of their own become the label.
+    if (action === undefined || (action !== null && typeof action === 'object')) {
+      var properties = action || {};
+      var props = {};
+      for (var key in properties) {
+        if (Object.prototype.hasOwnProperty.call(properties, key)) props[key] = properties[key];
+      }
+      if (!props.label) props.label = describeProps(props);
+      ZTA.track(category, props);
+      return;
+    }
     send({
       type: 'event',
       category: category,

@@ -209,6 +209,21 @@ async function initSchema() {
   `);
   await turso.execute(`CREATE INDEX IF NOT EXISTS idx_sites_config_user ON sites_config(user_id)`);
 
+  // All-time bests per site ("high scores"): peak_concurrent, longest_visit,
+  // most_pages_visit. Kept up to date at ingest (updateSiteRecords) and
+  // backfilled once from raw events (backfillSiteRecords), so they outlive
+  // the raw events that set them.
+  await turso.execute(`
+    CREATE TABLE IF NOT EXISTS site_records (
+      site_id TEXT NOT NULL,
+      record TEXT NOT NULL,
+      value REAL NOT NULL,
+      achieved_at TEXT NOT NULL,
+      detail TEXT,
+      PRIMARY KEY (site_id, record)
+    )
+  `);
+
   await turso.execute(`CREATE INDEX IF NOT EXISTS idx_teams_owner ON teams(owner_id)`);
   await turso.execute(`CREATE INDEX IF NOT EXISTS idx_team_members_team ON team_members(team_id)`);
   await turso.execute(`CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(user_id)`);
@@ -300,7 +315,7 @@ async function findActiveSession(siteId, identityHash, idleMs = 30 * 60 * 1000) 
  * the value (records keyed by their own ID). Site IDs are `site_` + 16 random
  * hex chars, so a substring match cannot hit another site.
  */
-const SITE_TABLES = ['pageviews', 'daily_rollups', 'page_rollups', 'dimension_rollups', 'utm_rollups', 'monthly_usage'];
+const SITE_TABLES = ['pageviews', 'daily_rollups', 'page_rollups', 'dimension_rollups', 'utm_rollups', 'monthly_usage', 'site_records'];
 
 async function purgeSiteData(siteId) {
   if (typeof siteId !== 'string' || !/^site_[A-Za-z0-9_]+$/.test(siteId)) {
@@ -504,6 +519,21 @@ async function ingestEvents(tableName, events) {
   // Execute all in a single batch
   await turso.batch([...insertStatements, ...rollupStatements]);
 
+  // High scores. A failure here must not lose the events, which are stored.
+  const sessionsBySite = new Map();
+  for (const e of eventsArray) {
+    if (e.event_type !== 'pageview' && e.event_type !== 'engagement') continue;
+    if (!sessionsBySite.has(e.site_id)) sessionsBySite.set(e.site_id, new Set());
+    sessionsBySite.get(e.site_id).add(e.session_hash);
+  }
+  for (const [siteId, sessions] of sessionsBySite) {
+    try {
+      await updateSiteRecords(siteId, [...sessions], now);
+    } catch (err) {
+      console.warn('[records] update failed', siteId, err.message);
+    }
+  }
+
   // Invalidate cache for affected sites
   const affectedSites = [...new Set(eventsArray.map(e => e.site_id))];
   for (const siteId of affectedSites) {
@@ -618,7 +648,7 @@ async function getStats(siteId, startDate, endDate) {
             FROM dimension_rollups
             WHERE site_id = ? AND date >= ? AND date <= ?
             GROUP BY dimension_type, dimension_value
-            ORDER BY dimension_type, views DESC`,
+            ORDER BY dimension_type, visitors DESC, views DESC, dimension_value`,
       args: [siteId, startDate.split(' ')[0], endDate.split(' ')[0]]
     }),
 
@@ -628,7 +658,7 @@ async function getStats(siteId, startDate, endDate) {
             FROM utm_rollups
             WHERE site_id = ? AND date >= ? AND date <= ?
             GROUP BY utm_type, utm_value
-            ORDER BY utm_type, views DESC`,
+            ORDER BY utm_type, visitors DESC, views DESC, utm_value`,
       args: [siteId, startDate.split(' ')[0], endDate.split(' ')[0]]
     }),
 
@@ -842,14 +872,203 @@ async function getRealtime(siteId) {
   const active = normalizeRows(activeResult.rows)[0] || {};
   const recent = normalizeRows(recentResult.rows);
 
+  // Where each current visitor is: their latest pageview in the active
+  // window, with how their visit has gone so far. No visitor hashes leave
+  // the server.
+  const nowResult = await turso.execute({
+    sql: `WITH latest AS (
+            SELECT identity_hash, session_hash, page_path, referrer_domain, context_country,
+                   context_device, timestamp,
+                   ROW_NUMBER() OVER (PARTITION BY identity_hash ORDER BY timestamp DESC, id DESC) AS rn
+            FROM pageviews
+            WHERE site_id = ? AND event_type = 'pageview' AND timestamp >= ?
+          )
+          SELECT l.page_path AS page, l.referrer_domain AS referrer, l.context_country AS country,
+                 l.context_device AS device, l.timestamp AS last_seen,
+                 (SELECT MIN(timestamp) FROM pageviews s
+                   WHERE s.session_hash = l.session_hash AND s.site_id = ? AND s.event_type = 'pageview') AS visit_start,
+                 (SELECT COUNT(*) FROM pageviews s
+                   WHERE s.session_hash = l.session_hash AND s.site_id = ? AND s.event_type = 'pageview') AS pages
+          FROM latest l WHERE rn = 1
+          ORDER BY l.timestamp DESC
+          LIMIT 200`,
+    args: [siteId, fiveMinutesAgo, siteId, siteId]
+  });
+  const onSiteNow = normalizeRows(nowResult.rows).map(v => ({
+    page: v.page || '/',
+    referrer: v.referrer || '',
+    country: v.country || '',
+    device: v.device || '',
+    lastSeen: v.last_seen,
+    visitStart: v.visit_start || v.last_seen,
+    pages: Number(v.pages || 1)
+  }));
+  const byPage = new Map();
+  for (const v of onSiteNow) byPage.set(v.page, (byPage.get(v.page) || 0) + 1);
+  const activePages = [...byPage]
+    .map(([page, visitors]) => ({ page, visitors }))
+    .sort((a, b) => b.visitors - a.visitors || a.page.localeCompare(b.page));
+
   return {
     active_visitors: active.active_5min || 0,
+    on_site_now: onSiteNow,
+    active_pages: activePages,
     pageviews_last_5min: active.pageviews_5min || 0,
     last_30_minutes: active.visitors_30min || 0,
     today: active.visitors_today || 0,
     recent_pageviews: recent,
     visitors_per_minute: [],
     traffic_sources: []
+  };
+}
+
+// A visitor counts as "current" for this long after their last pageview.
+const ACTIVE_WINDOW_MS = 5 * 60 * 1000;
+
+function sqlTime(date) {
+  return date.toISOString().replace('T', ' ').split('.')[0];
+}
+
+// Upsert that only replaces a record the new value beats.
+const RECORD_UPSERT = `ON CONFLICT(site_id, record) DO UPDATE SET
+  value = excluded.value, achieved_at = excluded.achieved_at, detail = excluded.detail
+  WHERE excluded.value > site_records.value`;
+
+// Per-session length and page count, for `sessionFilter` (SQL, with `args`).
+// A visit lasts the longer of its summed engagement time and the span from
+// its first to its last pageview — the same rule as getStats' avg duration.
+function sessionTotalsSql(sessionFilter) {
+  return `SELECT session_hash,
+                 MAX(COALESCE(SUM(CASE WHEN event_type = 'engagement' THEN meta_duration END), 0),
+                     COALESCE((julianday(MAX(CASE WHEN event_type = 'pageview' THEN timestamp END))
+                             - julianday(MIN(CASE WHEN event_type = 'pageview' THEN timestamp END))) * 86400, 0)) AS duration,
+                 SUM(CASE WHEN event_type = 'pageview' THEN 1 ELSE 0 END) AS pages,
+                 MIN(CASE WHEN event_type = 'pageview' THEN timestamp END) AS started,
+                 MAX(context_country) AS country
+          FROM pageviews
+          WHERE site_id = ? AND event_type IN ('pageview', 'engagement') AND ${sessionFilter}
+          GROUP BY session_hash`;
+}
+
+function recordStatements(siteId, sessionFilter, filterArgs, achievedAt) {
+  const detail = `json_object('pages', pages, 'duration', CAST(ROUND(duration) AS INTEGER), 'country', country, 'started', started)`;
+  return [
+    {
+      sql: `INSERT INTO site_records (site_id, record, value, achieved_at, detail)
+            SELECT ?, 'longest_visit', ROUND(duration), ${achievedAt === null ? 'started' : '?'}, ${detail}
+            FROM (${sessionTotalsSql(sessionFilter)}) WHERE duration > 0 AND pages > 0
+            ORDER BY duration DESC LIMIT 1
+            ${RECORD_UPSERT}`,
+      args: [siteId, ...(achievedAt === null ? [] : [achievedAt]), siteId, ...filterArgs]
+    },
+    {
+      sql: `INSERT INTO site_records (site_id, record, value, achieved_at, detail)
+            SELECT ?, 'most_pages_visit', pages, ${achievedAt === null ? 'started' : '?'}, ${detail}
+            FROM (${sessionTotalsSql(sessionFilter)}) WHERE pages > 0
+            ORDER BY pages DESC, duration DESC LIMIT 1
+            ${RECORD_UPSERT}`,
+      args: [siteId, ...(achievedAt === null ? [] : [achievedAt]), siteId, ...filterArgs]
+    }
+  ];
+}
+
+/**
+ * Raise a site's records after an ingest: visitors on the site right now, and
+ * the visits (`sessionHashes`) the ingested events belong to.
+ */
+async function updateSiteRecords(siteId, sessionHashes, now = new Date()) {
+  const at = sqlTime(now);
+  const statements = [{
+    sql: `INSERT INTO site_records (site_id, record, value, achieved_at, detail)
+          SELECT ?, 'peak_concurrent', n, ?, NULL FROM (
+            SELECT COUNT(DISTINCT identity_hash) AS n FROM pageviews
+            WHERE site_id = ? AND event_type = 'pageview' AND timestamp >= ?
+          ) WHERE n > 0
+          ${RECORD_UPSERT}`,
+    args: [siteId, at, siteId, sqlTime(new Date(now.getTime() - ACTIVE_WINDOW_MS))]
+  }];
+  if (sessionHashes.length > 0) {
+    const placeholders = sessionHashes.map(() => '?').join(', ');
+    statements.push(...recordStatements(siteId, `session_hash IN (${placeholders})`, sessionHashes, at));
+  }
+  await turso.batch(statements, 'write');
+}
+
+/**
+ * Work a site's records out from all of its stored raw events, once (a
+ * 'backfilled' row marks it done). Records set before then come from here;
+ * later ones from updateSiteRecords. Peak concurrency is the most distinct
+ * visitors with a pageview in any 5-minute window ending at a pageview.
+ */
+async function backfillSiteRecords(siteId) {
+  const windowSeconds = ACTIVE_WINDOW_MS / 1000;
+  await turso.batch([
+    {
+      sql: `INSERT INTO site_records (site_id, record, value, achieved_at, detail)
+            SELECT ?, 'peak_concurrent', n, at, NULL FROM (
+              SELECT a.timestamp AS at, COUNT(DISTINCT b.identity_hash) AS n
+              FROM pageviews a
+              JOIN pageviews b ON b.site_id = a.site_id AND b.event_type = 'pageview'
+                AND b.timestamp >= datetime(a.timestamp, '-${windowSeconds} seconds') AND b.timestamp <= a.timestamp
+              WHERE a.site_id = ? AND a.event_type = 'pageview'
+              GROUP BY a.id
+              ORDER BY n DESC, a.timestamp ASC LIMIT 1
+            ) WHERE n > 0
+            ${RECORD_UPSERT}`,
+      args: [siteId, siteId]
+    },
+    ...recordStatements(siteId, '1 = 1', [], null),
+    {
+      sql: `INSERT OR IGNORE INTO site_records (site_id, record, value, achieved_at) VALUES (?, 'backfilled', 1, ?)`,
+      args: [siteId, sqlTime(new Date())]
+    }
+  ], 'write');
+}
+
+/**
+ * A site's all-time bests, for the dashboard. Best days come from the daily
+ * rollups, which keep the full history.
+ */
+async function getSiteRecords(siteId) {
+  const read = () => turso.execute({
+    sql: `SELECT record, value, achieved_at, detail FROM site_records WHERE site_id = ?`,
+    args: [siteId]
+  });
+  let rows = normalizeRows((await read()).rows);
+  if (!rows.some(r => r.record === 'backfilled')) {
+    await backfillSiteRecords(siteId);
+    rows = normalizeRows((await read()).rows);
+  }
+  const [bestVisitors, bestPageviews] = await Promise.all([
+    turso.execute({
+      sql: `SELECT date, unique_visitors AS n FROM daily_rollups WHERE site_id = ? AND unique_visitors > 0
+            ORDER BY unique_visitors DESC, date ASC LIMIT 1`,
+      args: [siteId]
+    }),
+    turso.execute({
+      sql: `SELECT date, pageviews AS n FROM daily_rollups WHERE site_id = ? AND pageviews > 0
+            ORDER BY pageviews DESC, date ASC LIMIT 1`,
+      args: [siteId]
+    })
+  ]);
+
+  const record = (name) => {
+    const row = rows.find(r => r.record === name);
+    if (!row) return null;
+    let detail = null;
+    try { detail = row.detail ? JSON.parse(row.detail) : null; } catch { /* ignore */ }
+    return { value: Number(row.value), at: row.achieved_at, ...(detail ? { detail } : {}) };
+  };
+  const day = (result) => {
+    const row = normalizeRows(result.rows)[0];
+    return row ? { value: Number(row.n), date: row.date } : null;
+  };
+  return {
+    peakConcurrent: record('peak_concurrent'),
+    longestVisit: record('longest_visit'),
+    mostPagesVisit: record('most_pages_visit'),
+    bestDayVisitors: day(bestVisitors),
+    bestDayPageviews: day(bestPageviews)
   };
 }
 
@@ -1343,6 +1562,9 @@ export {
   countEvents,
   getCustomEvents,
   getRealtimeCached as getRealtime,
+  getSiteRecords,
+  updateSiteRecords,
+  backfillSiteRecords,
   exportData,
   debugGetCount,
   debugGetRecent,

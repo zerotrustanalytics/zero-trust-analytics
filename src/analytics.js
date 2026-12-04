@@ -147,6 +147,18 @@
 
   // Track custom events (detailed)
   ZTA.trackEvent = function(category, action, label, value) {
+    // trackEvent('download', { os: 'mac' }) means track('download', { os: 'mac' }).
+    // Properties without a label of their own become the label.
+    if (action === undefined || (action !== null && typeof action === 'object')) {
+      var properties = action || {};
+      var props = {};
+      for (var key in properties) {
+        if (Object.prototype.hasOwnProperty.call(properties, key)) props[key] = properties[key];
+      }
+      if (!props.label) props.label = describeProps(props);
+      ZTA.track(category, props);
+      return;
+    }
     ZTA.send({
       type: 'event',
       category: category,
@@ -156,6 +168,18 @@
       path: window.location.pathname
     });
   };
+
+  // Event properties as a label: "os: mac, from: /".
+  function describeProps(properties) {
+    var parts = [];
+    for (var key in properties) {
+      if (!Object.prototype.hasOwnProperty.call(properties, key)) continue;
+      if (/^(category|label|value|amount|path)$/.test(key)) continue;
+      var v = properties[key];
+      if ((typeof v === 'string' && v) || typeof v === 'number' || typeof v === 'boolean') parts.push(key + ': ' + v);
+    }
+    return parts.length ? parts.join(', ') : null;
+  }
 
   // Simple event tracking API
   // Usage: ZTA.track('signup')

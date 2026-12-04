@@ -1,6 +1,6 @@
 import { authenticateRequest } from './lib/auth.js';
 import { getUserSites, getUser, getUserById } from './lib/storage.js';
-import { getRealtime, getActualUsageFromPageviews, getCurrentMonth } from './lib/turso.js';
+import { getRealtime, getSiteRecords, getActualUsageFromPageviews, getCurrentMonth } from './lib/turso.js';
 import { Config, effectivePlan } from './lib/config.js';
 
 export default async function handler(req, context) {
@@ -104,6 +104,9 @@ export default async function handler(req, context) {
         recentPageviews: [],
         visitorsPerMinute: [],
         trafficSources: [],
+        onSiteNow: [],
+        activePages: [],
+        records: null,
         timestamp: new Date().toISOString(),
         _meta: {
           usageLimitReached: true,
@@ -121,6 +124,13 @@ export default async function handler(req, context) {
     // Get realtime data from database
     console.log('[realtime] Calling getRealtime', { siteId });
     const realtime = await getRealtime(siteId);
+    // Records are a bonus: a failure leaves them out rather than failing the response.
+    let records = null;
+    try {
+      records = await getSiteRecords(siteId);
+    } catch (err) {
+      console.warn('[realtime] records unavailable:', err.message);
+    }
     console.log('[realtime] Got realtime data', {
       siteId,
       active_visitors: realtime.active_visitors,
@@ -167,6 +177,10 @@ export default async function handler(req, context) {
       recentPageviews: realtime.recent_pageviews,
       visitorsPerMinute: realtime.visitors_per_minute,
       trafficSources,
+      // Each current visitor's page and visit so far, and those pages counted.
+      onSiteNow: realtime.on_site_now || [],
+      activePages: realtime.active_pages || [],
+      records,
       timestamp: new Date().toISOString()
     }), {
       status: 200,
