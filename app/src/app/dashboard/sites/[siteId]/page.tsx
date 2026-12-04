@@ -532,6 +532,7 @@ const DEVICE_ICONS: Record<string, JSX.Element> = {
 }
 
 const LOCATIONS_SHOWN = 10
+const SOURCES_SHOWN = 5
 
 export default function SiteDetailsPage() {
   const params = useParams()
@@ -556,6 +557,7 @@ export default function SiteDetailsPage() {
   const [drilldownSource, setDrilldownSource] = useState<string | null>(null)
   const [locationTab, setLocationTab] = useState<'countries' | 'regions' | 'cities'>('countries')
   const [locationsShowAll, setLocationsShowAll] = useState(false)
+  const [sourcesShowAll, setSourcesShowAll] = useState(false)
   const [techTab, setTechTab] = useState<'browsers' | 'os' | 'devices'>('browsers')
   const [annotations, setAnnotations] = useState<Array<{ id: string; title: string; date: string; category: string }>>([])
 
@@ -729,11 +731,11 @@ export default function SiteDetailsPage() {
     []
   )
 
-  // Traffic sources (referrers plus Direct), merged by display name, top 5
+  // Traffic sources (referrers plus Direct), merged by display name
   const uniqueVisitors = stats?.summary?.unique_visitors || 0
   const trafficSources = buildTrafficSources(stats?.sources || [], uniqueVisitors)
-    .slice(0, 5)
     .map(s => ({ ...s, icon: SOURCE_ICONS[s.iconKey] || SOURCE_ICONS['direct'] }))
+  const visibleSources = sourcesShowAll ? trafficSources : trafficSources.slice(0, SOURCES_SHOWN)
 
   const locationRows: DataItem[] =
     (locationTab === 'countries' ? stats?.countriesList : locationTab === 'regions' ? stats?.regions : stats?.cities) || []
@@ -1077,7 +1079,7 @@ export default function SiteDetailsPage() {
                 </tr>
               </thead>
               <tbody>
-                {trafficSources.length > 0 ? trafficSources.map((source, i) => (
+                {visibleSources.length > 0 ? visibleSources.map((source, i) => (
                   <tr
                     key={i}
                     className="border-b border-gray-50 dark:border-gray-700/50 last:border-0 hover:bg-gray-50 dark:hover:bg-gray-700/30 cursor-pointer transition"
@@ -1102,6 +1104,16 @@ export default function SiteDetailsPage() {
                 )}
               </tbody>
             </table>
+          )}
+          {trafficTab === 'sources' && trafficSources.length > SOURCES_SHOWN && (
+            <div className="mt-4 text-center">
+              <button
+                onClick={() => setSourcesShowAll(v => !v)}
+                className="px-4 py-2 text-sm text-primary hover:bg-primary/5 rounded-lg transition"
+              >
+                {sourcesShowAll ? `Show top ${SOURCES_SHOWN}` : `Show all ${trafficSources.length} sources`}
+              </button>
+            </div>
           )}
         </div>
 

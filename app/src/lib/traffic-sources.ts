@@ -38,10 +38,27 @@ export function isDirect(source: string): boolean {
   return s === '' || s === 'direct' || s === '(direct)'
 }
 
+// AI assistants by name. Checked before search engines: some live on a search
+// engine's domain (gemini.google.com, copilot.microsoft.com), and the Channels
+// tab counts them as AI (netlify/functions/lib/channels.js).
+const AI_SOURCES: [string, string[]][] = [
+  ['ChatGPT', ['chatgpt', 'openai']],
+  ['Gemini', ['gemini', 'bard']],
+  ['Perplexity', ['perplexity']],
+  ['Claude', ['claude', 'anthropic']],
+  ['Copilot', ['copilot']],
+  ['DeepSeek', ['deepseek']],
+  ['You.com', ['you.com']],
+  ['Phind', ['phind']],
+  ['Poe', ['poe.com']],
+]
+
 // Display name and icon key for a referrer host. Hosts of the same service
 // (google.com, www.google.co.uk) share a name so they can be merged.
 export function sourceDisplay(referrer: string): { name: string; iconKey: string } {
   if (isDirect(referrer)) return { name: DIRECT, iconKey: 'direct' }
+  const ai = AI_SOURCES.find(([, tokens]) => matchesAny(referrer, tokens))
+  if (ai) return { name: ai[0], iconKey: 'direct' }
   if (matchesHost(referrer, 'google')) return { name: 'Google', iconKey: 'google' }
   if (matchesAny(referrer, ['twitter', 't.co', 'x.com'])) return { name: 'Twitter', iconKey: 'twitter' }
   if (matchesAny(referrer, ['facebook', 'fb.com', 'fb.me'])) return { name: 'Facebook', iconKey: 'facebook' }

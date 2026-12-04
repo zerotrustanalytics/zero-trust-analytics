@@ -29,6 +29,17 @@ describe('sourceDisplay', () => {
     expect(sourceDisplay('microsoft.com').name).toBe('microsoft.com')
     expect(sourceDisplay('news.ycombinator.com').name).toBe('Hacker News')
   })
+
+  it('names AI assistants, even on a search engine domain', () => {
+    expect(sourceDisplay('gemini.google.com').name).toBe('Gemini')
+    expect(sourceDisplay('chatgpt.com').name).toBe('ChatGPT')
+    expect(sourceDisplay('www.perplexity.ai').name).toBe('Perplexity')
+    expect(sourceDisplay('com.google.android.googlequicksearchbox').name).toBe('Google')
+  })
+
+  it('merges app referrers into their service', () => {
+    expect(sourceDisplay('com.reddit.frontpage').name).toBe('Reddit')
+  })
 })
 
 // Shaped like the production dashboard: 1764 unique visitors, 1088 referred.
