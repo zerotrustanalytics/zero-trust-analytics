@@ -8,6 +8,7 @@ import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceL
 import { format, subDays } from 'date-fns'
 import { useSiteContext } from '@/components/dashboard/SiteContext'
 import { ShareModal } from '@/components/dashboard/ShareModal'
+import { buildTrafficSources } from '@/lib/traffic-sources'
 import { chart } from '@/lib/chart-theme'
 import { LiveNow, SiteRecordsCard, type LiveData } from '@/components/dashboard/LiveNow'
 import { countryFlag, countryName } from '@/lib/countries'
@@ -58,6 +59,8 @@ interface Stats {
   entryPages: DataItem[]
   exitPages: DataItem[]
   sources: DataItem[]
+  // Marketing channels incl. Direct, classified server-side from referrer + UTM
+  channels?: DataItem[]
   devicesList: DataItem[]
   browsersList: DataItem[]
   operatingSystems: DataItem[]
@@ -243,88 +246,6 @@ const CHANNEL_COLORS: Record<string, string> = {
   'Display': 'bg-cyan-100 text-cyan-800 dark:bg-cyan-900/30 dark:text-cyan-400',
   'Affiliates': 'bg-teal-100 text-teal-800 dark:bg-teal-900/30 dark:text-teal-400',
   'AI': 'bg-violet-100 text-violet-800 dark:bg-violet-900/30 dark:text-violet-400',
-}
-
-// Search engines for organic search detection
-const SEARCH_ENGINES = ['google', 'bing', 'yahoo', 'duckduckgo', 'baidu', 'yandex', 'ecosia', 'ask']
-
-// Social networks for organic social detection
-const SOCIAL_NETWORKS = ['facebook', 'twitter', 't.co', 'linkedin', 'instagram', 'pinterest', 'reddit', 'tiktok', 'youtube', 'snapchat', 'tumblr', 'whatsapp', 'telegram', 'discord', 'mastodon', 'threads']
-
-// AI platforms for AI traffic detection
-const AI_PLATFORMS = ['chatgpt', 'openai', 'perplexity', 'claude', 'anthropic', 'bard', 'gemini', 'copilot', 'deepseek', 'you.com', 'phind', 'poe']
-
-// Email providers/services
-const EMAIL_SERVICES = ['mail', 'email', 'newsletter', 'mailchimp', 'sendgrid', 'constantcontact', 'hubspot', 'klaviyo', 'campaign-archive']
-
-// Categorize traffic into channels
-function categorizeToChannel(source: string, medium?: string, referrer?: string): string {
-  const src = (source || '').toLowerCase()
-  const med = (medium || '').toLowerCase()
-  const ref = (referrer || '').toLowerCase()
-
-  // Direct traffic
-  if (!source || source === 'direct' || source === '(direct)' || source === '') {
-    return 'Direct'
-  }
-
-  // AI traffic
-  if (AI_PLATFORMS.some(ai => src.includes(ai) || ref.includes(ai))) {
-    return 'AI'
-  }
-
-  // Paid Search (Google Ads, Bing Ads, etc.)
-  if (med === 'cpc' || med === 'ppc' || med === 'paid' || med === 'paidsearch' ||
-      (SEARCH_ENGINES.some(se => src.includes(se)) && (med === 'cpc' || med === 'ppc'))) {
-    return 'Paid Search'
-  }
-
-  // Paid Social
-  if ((med === 'paid_social' || med === 'paidsocial' || med === 'social_paid') ||
-      (SOCIAL_NETWORKS.some(sn => src.includes(sn)) && (med === 'cpc' || med === 'ppc' || med === 'paid'))) {
-    return 'Paid Social'
-  }
-
-  // Organic Search
-  if (SEARCH_ENGINES.some(se => src.includes(se) || ref.includes(se))) {
-    return 'Organic Search'
-  }
-
-  // Organic Social
-  if (SOCIAL_NETWORKS.some(sn => src.includes(sn) || ref.includes(sn))) {
-    return 'Organic Social'
-  }
-
-  // Email
-  if (med === 'email' || EMAIL_SERVICES.some(em => src.includes(em) || ref.includes(em))) {
-    return 'Email'
-  }
-
-  // Display/Banner ads
-  if (med === 'display' || med === 'banner' || med === 'cpm') {
-    return 'Display'
-  }
-
-  // Affiliates
-  if (med === 'affiliate' || med === 'affiliates' || src.includes('affiliate')) {
-    return 'Affiliates'
-  }
-
-  // Default to Referral for anything else with a source
-  return 'Referral'
-}
-
-// Map referrer to source
-function mapReferrerToSource(referrer: string): { name: string; icon: JSX.Element } {
-  const domain = referrer.toLowerCase()
-  if (domain.includes('google')) return { name: 'Google', icon: SOURCE_ICONS['google'] }
-  if (domain.includes('twitter') || domain.includes('t.co')) return { name: 'Twitter', icon: SOURCE_ICONS['twitter'] }
-  if (domain.includes('facebook') || domain.includes('fb.')) return { name: 'Facebook', icon: SOURCE_ICONS['facebook'] }
-  if (domain.includes('linkedin')) return { name: 'LinkedIn', icon: SOURCE_ICONS['linkedin'] }
-  if (domain.includes('reddit')) return { name: 'Reddit', icon: SOURCE_ICONS['reddit'] }
-  if (domain.includes('ycombinator') || domain.includes('news.ycombinator')) return { name: 'Hacker News', icon: SOURCE_ICONS['hackernews'] }
-  if (!referrer || referrer === 'Direct' || referrer === '') return { name: 'Direct', icon: SOURCE_ICONS['direct'] }
-  return { name: referrer, icon: SOURCE_ICONS['direct'] }
 }
 
 // Get browser icon
@@ -808,48 +729,17 @@ export default function SiteDetailsPage() {
     []
   )
 
-  // Prepare traffic sources with Direct
-  const totalReferrerVisitors = stats?.sources?.reduce((sum, s) => sum + s.visitors, 0) || 0
-  const directTraffic = Math.max(0, (stats?.summary?.unique_visitors || 0) - totalReferrerVisitors)
-  const trafficSources = [
-    ...(directTraffic > 0 ? [{ name: 'Direct', visitors: directTraffic, views: 0 }] : []),
-    ...(stats?.sources || [])
-  ].slice(0, 5).map(item => ({
-    ...item,
-    ...mapReferrerToSource(item.name)
-  }))
+  // Traffic sources (referrers plus Direct), merged by display name, top 5
+  const uniqueVisitors = stats?.summary?.unique_visitors || 0
+  const trafficSources = buildTrafficSources(stats?.sources || [], uniqueVisitors)
+    .slice(0, 5)
+    .map(s => ({ ...s, icon: SOURCE_ICONS[s.iconKey] || SOURCE_ICONS['direct'] }))
 
-  // Prepare channels data (aggregate sources into marketing channels)
-  const allSources = [
-    ...(directTraffic > 0 ? [{ name: 'Direct', visitors: directTraffic, views: 0 }] : []),
-    ...(stats?.sources || [])
-  ]
-
-  // Get UTM mediums for better channel detection
-  const utmMediums = stats?.utm?.mediums || []
   const locationRows: DataItem[] =
     (locationTab === 'countries' ? stats?.countriesList : locationTab === 'regions' ? stats?.regions : stats?.cities) || []
 
-  const getMediumForSource = (sourceName: string) => {
-    const matchingMedium = utmMediums.find(m =>
-      sourceName.toLowerCase().includes(m.name.toLowerCase()) ||
-      m.name.toLowerCase().includes(sourceName.toLowerCase())
-    )
-    return matchingMedium?.name
-  }
-
-  // Aggregate into channels
-  const channelMap = new Map<string, number>()
-  allSources.forEach(source => {
-    const medium = getMediumForSource(source.name)
-    const channel = categorizeToChannel(source.name, medium, source.name)
-    channelMap.set(channel, (channelMap.get(channel) || 0) + source.visitors)
-  })
-
-  // Convert to array and sort by visitors
-  const channels = Array.from(channelMap.entries())
-    .map(([name, visitors]) => ({ name, visitors }))
-    .sort((a, b) => b.visitors - a.visitors)
+  // Marketing channels (server-classified from referrer and UTM tags)
+  const channels = (stats?.channels || [])
     .slice(0, 8)
 
   // Prepare devices data

@@ -11,6 +11,7 @@
 import { createClient } from '@libsql/client';
 import { Config } from './config.js';
 import * as cache from './cache.js';
+import { classifyChannel } from './channels.js';
 
 const turso = createClient({
   url: Config.database.url,
@@ -55,6 +56,8 @@ async function initSchema() {
       utm_content TEXT,
       utm_term TEXT,
       city TEXT,
+      -- Marketing channel (lib/channels.js); null without referrer/UTM
+      traffic_channel TEXT,
 
       -- Context fields (already denormalized)
       context_device TEXT,
@@ -71,6 +74,9 @@ async function initSchema() {
       payload TEXT
     )
   `);
+
+  // Databases created before traffic_channel existed.
+  await ensureTrafficChannelColumn();
 
   // === ROLLUP TABLES ===
 
@@ -253,6 +259,31 @@ function dayBounds(date) {
   return [`${date} 00:00:00`, `${next.toISOString().split('T')[0]} 00:00:00`];
 }
 
+// pageviews.traffic_channel was added after launch. Adding it is idempotent;
+// ingest also calls this (once per process) so tracking cannot fail on a
+// database whose startup schema init was skipped.
+let trafficChannelColumn = null;
+function ensureTrafficChannelColumn() {
+  if (!trafficChannelColumn) {
+    trafficChannelColumn = turso.execute('ALTER TABLE pageviews ADD COLUMN traffic_channel TEXT')
+      .catch((err) => {
+        if (/duplicate column/i.test(String(err?.message))) return;
+        trafficChannelColumn = null; // retry next time
+        throw err;
+      });
+  }
+  return trafficChannelColumn;
+}
+
+// Marketing channel of a pageview's payload, or null (see lib/channels.js).
+function channelOf(payload) {
+  return classifyChannel({
+    referrer: payload.referrer_domain,
+    utmSource: payload.utm_source,
+    utmMedium: payload.utm_medium
+  });
+}
+
 // [type, value, column] for each non-empty rollup dimension of a pageview.
 function rollupDimensions(e, payload) {
   return [
@@ -262,7 +293,8 @@ function rollupDimensions(e, payload) {
     ['country', e.context_country, 'context_country'],
     ['region', e.context_region, 'context_region'],
     ['city', payload.city, 'city'],
-    ['referrer', payload.referrer_domain, 'referrer_domain']
+    ['referrer', payload.referrer_domain, 'referrer_domain'],
+    ['channel', channelOf(payload), 'traffic_channel']
   ].filter(([, value]) => value);
 }
 
@@ -377,6 +409,7 @@ async function listSitesWithEvents() {
 }
 
 async function ingestEvents(tableName, events) {
+  await ensureTrafficChannelColumn();
   const eventsArray = Array.isArray(events) ? events : [events];
   const now = new Date();
   const date = now.toISOString().split('T')[0];
@@ -390,9 +423,10 @@ async function ingestEvents(tableName, events) {
       sql: `INSERT INTO ${tableName} (
         timestamp, site_id, identity_hash, session_hash, event_type,
         page_path, referrer_domain, utm_source, utm_medium, utm_campaign, utm_content, utm_term, city,
+        traffic_channel,
         context_device, context_browser, context_os, context_country, context_region,
         meta_is_bounce, meta_duration, payload
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [
         e.timestamp,
         e.site_id,
@@ -408,6 +442,7 @@ async function ingestEvents(tableName, events) {
         payload.utm_content || null,
         payload.utm_term || null,
         payload.city || null,
+        e.event_type === 'pageview' ? channelOf(payload) : null,
         // Context
         e.context_device,
         e.context_browser,
@@ -813,6 +848,7 @@ async function getStats(siteId, startDate, endDate) {
       })),
     // Dimensions
     sources: dimensionsByType.referrer || [],
+    channels: channelsWithDirect(dimensionsByType.channel || [], totals.unique_visitors),
     devicesList: dimensionsByType.device || [],
     browsersList: dimensionsByType.browser || [],
     operatingSystems: dimensionsByType.os || [],
@@ -1156,6 +1192,19 @@ async function migrateExistingData(siteId = null) {
 }
 
 /**
+ * Channel rows plus Direct: visitors with no channel (no referrer and no UTM
+ * tag). Visitor counts are per-day uniques summed over the range, like
+ * unique_visitors, so Direct is the remainder. A visitor who arrived two ways
+ * in one day counts in both channels, so the remainder floors at 0.
+ */
+function channelsWithDirect(channelRows, uniqueVisitors) {
+  const withChannel = channelRows.reduce((sum, c) => sum + (c.visitors || 0), 0);
+  const direct = Math.max(0, (uniqueVisitors || 0) - withChannel);
+  const rows = direct > 0 ? [...channelRows, { name: 'Direct', views: 0, visitors: direct }] : [...channelRows];
+  return rows.sort((a, b) => b.visitors - a.visitors || a.name.localeCompare(b.name));
+}
+
+/**
  * Rebuild rollup tables from pageviews data
  */
 async function rebuildRollups(siteId = null) {
@@ -1208,8 +1257,10 @@ async function rebuildRollups(siteId = null) {
 
   // Rebuild dimension rollups
   // Note: dimension/column names are hardcoded constants, not user input
+  await backfillTrafficChannels(siteId);
   const dimensions = ['context_device:device', 'context_browser:browser', 'context_os:os',
-                      'context_country:country', 'context_region:region', 'city:city', 'referrer_domain:referrer'];
+                      'context_country:country', 'context_region:region', 'city:city', 'referrer_domain:referrer',
+                      'traffic_channel:channel'];
 
   for (const dim of dimensions) {
     const [col, type] = dim.split(':');
@@ -1251,6 +1302,132 @@ async function rebuildRollups(siteId = null) {
   }
 
   console.log('[turso] Rollups rebuilt');
+}
+
+/**
+ * Fill pageviews.traffic_channel for stored pageviews that have a referrer or
+ * UTM tag but no channel yet (stored before channels existed). Classifies each
+ * distinct (referrer, utm_source, utm_medium) once. Returns rows updated.
+ */
+async function backfillTrafficChannels(siteId = null) {
+  await ensureTrafficChannelColumn();
+  const siteClause = siteId ? 'AND site_id = ?' : '';
+  const siteArgs = siteId ? [siteId] : [];
+  const pending = `event_type = 'pageview' AND traffic_channel IS NULL
+    AND (COALESCE(referrer_domain, '') != '' OR COALESCE(utm_source, '') != '' OR COALESCE(utm_medium, '') != '')`;
+
+  const combos = await turso.execute({
+    sql: `SELECT DISTINCT referrer_domain, utm_source, utm_medium FROM pageviews WHERE ${pending} ${siteClause}`,
+    args: siteArgs
+  });
+  const updates = [];
+  for (const row of combos.rows) {
+    const channel = classifyChannel({ referrer: row.referrer_domain, utmSource: row.utm_source, utmMedium: row.utm_medium });
+    if (!channel) continue;
+    updates.push({
+      sql: `UPDATE pageviews SET traffic_channel = ?
+            WHERE ${pending} ${siteClause}
+              AND referrer_domain IS ? AND utm_source IS ? AND utm_medium IS ?`,
+      args: [channel, ...siteArgs, row.referrer_domain, row.utm_source, row.utm_medium]
+    });
+  }
+  let rows = 0;
+  for (let i = 0; i < updates.length; i += 200) {
+    const results = await turso.batch(updates.slice(i, i + 200), 'write');
+    rows += results.reduce((sum, r) => sum + r.rowsAffected, 0);
+  }
+  return rows;
+}
+
+/**
+ * Rebuild the 'channel' dimension rollups for one site, day by day.
+ *
+ * A day whose raw pageviews are all still stored (raw count >= the daily
+ * rollup's pageviews) is rebuilt from pageviews.traffic_channel, which uses
+ * referrer and UTM tags. A day whose raw events were purged by retention (or
+ * imported as rollups only) falls back to classifying that day's referrer
+ * rollups: no UTM data, and a visitor seen via two referrers of the same
+ * channel counts twice, as the dashboard's old client-side channels did.
+ *
+ * Other rollups are untouched. With dryRun, returns the plan without writing.
+ */
+async function rebuildChannelRollups(siteId, { dryRun = true } = {}) {
+  if (!siteId) throw new Error('rebuildChannelRollups: siteId required');
+  if (!dryRun) await backfillTrafficChannels(siteId);
+
+  const [daily, raw, rawChannels, referrers] = await Promise.all([
+    turso.execute({ sql: 'SELECT date, pageviews FROM daily_rollups WHERE site_id = ?', args: [siteId] }),
+    turso.execute({
+      sql: `SELECT DATE(timestamp) AS date, COUNT(*) AS n FROM pageviews
+            WHERE site_id = ? AND event_type = 'pageview' GROUP BY DATE(timestamp)`,
+      args: [siteId]
+    }),
+    // In a dry run traffic_channel may not be filled yet: classify in JS.
+    turso.execute({
+      sql: `SELECT DATE(timestamp) AS date, referrer_domain, utm_source, utm_medium, identity_hash, COUNT(*) AS views
+            FROM pageviews
+            WHERE site_id = ? AND event_type = 'pageview'
+              AND (COALESCE(referrer_domain, '') != '' OR COALESCE(utm_source, '') != '' OR COALESCE(utm_medium, '') != '')
+            GROUP BY 1, 2, 3, 4, 5`,
+      args: [siteId]
+    }),
+    turso.execute({
+      sql: `SELECT date, dimension_value AS referrer, views, visitors FROM dimension_rollups
+            WHERE site_id = ? AND dimension_type = 'referrer'`,
+      args: [siteId]
+    })
+  ]);
+
+  const rawCount = new Map(raw.rows.map(r => [r.date, Number(r.n)]));
+  const rollupCount = new Map(daily.rows.map(r => [r.date, Number(r.pageviews)]));
+  const allDates = new Set([...rawCount.keys(), ...rollupCount.keys()]);
+  const fromRaw = new Set([...allDates].filter(d => (rawCount.get(d) || 0) > 0 && (rawCount.get(d) || 0) >= (rollupCount.get(d) || 0)));
+
+  // date|channel -> { views, visitors }
+  const totals = new Map();
+  const add = (date, channel, views, visitors) => {
+    const key = `${date}|${channel}`;
+    const t = totals.get(key) || { date, channel, views: 0, visitors: 0 };
+    t.views += views;
+    t.visitors += visitors;
+    totals.set(key, t);
+  };
+
+  const seen = new Set();
+  for (const r of rawChannels.rows) {
+    if (!fromRaw.has(r.date)) continue;
+    const channel = classifyChannel({ referrer: r.referrer_domain, utmSource: r.utm_source, utmMedium: r.utm_medium });
+    if (!channel) continue;
+    const visitorKey = `${r.date}|${channel}|${r.identity_hash}`;
+    add(r.date, channel, Number(r.views), seen.has(visitorKey) ? 0 : 1);
+    seen.add(visitorKey);
+  }
+  for (const r of referrers.rows) {
+    if (fromRaw.has(r.date)) continue;
+    const channel = classifyChannel({ referrer: r.referrer });
+    if (channel) add(r.date, channel, Number(r.views) || 0, Number(r.visitors) || 0);
+  }
+
+  const rows = [...totals.values()].sort((a, b) => a.date.localeCompare(b.date) || a.channel.localeCompare(b.channel));
+  const plan = {
+    siteId,
+    daysFromRaw: fromRaw.size,
+    daysFromReferrers: [...allDates].filter(d => !fromRaw.has(d)).length,
+    rows: rows.length,
+    visitorsByChannel: rows.reduce((acc, r) => ({ ...acc, [r.channel]: (acc[r.channel] || 0) + r.visitors }), {})
+  };
+  if (dryRun) return { ...plan, dryRun: true };
+
+  await turso.batch([
+    { sql: `DELETE FROM dimension_rollups WHERE site_id = ? AND dimension_type = 'channel'`, args: [siteId] },
+    ...rows.map(r => ({
+      sql: `INSERT INTO dimension_rollups (site_id, date, dimension_type, dimension_value, views, visitors)
+            VALUES (?, ?, 'channel', ?, ?, ?)`,
+      args: [siteId, r.date, r.channel, r.views, r.visitors]
+    }))
+  ], 'write');
+  cache.invalidateSite(siteId).catch(() => {});
+  return { ...plan, dryRun: false };
 }
 
 // Debug functions (unchanged)
@@ -1556,6 +1733,8 @@ export {
   ingestEvents,
   findActiveSession,
   purgeEventsBefore,
+  backfillTrafficChannels,
+  rebuildChannelRollups,
   purgeSiteData,
   listSitesWithEvents,
   getStatsCached as getStats,
