@@ -29,10 +29,17 @@ export function blobKv(name = BILLING_STORE) {
   };
 }
 
-/** Plans for launchkit: every paid tier that has a Stripe price. No seats: ZTA plans are priced on events. */
+/**
+ * Plans for launchkit: every paid tier that has a Stripe price. No seats: ZTA plans are priced on events.
+ * A tier may list several price ids (comma-separated, or an array): the first is the one sold at checkout, all of them
+ * count as the tier, so subscribers on an old price keep their plan after the price changes.
+ */
 export function ztaPlans(tiers = Config.pricing.tiers) {
   const plans = {};
-  for (const [id, t] of Object.entries(tiers)) if (t.stripePriceId) plans[id] = { priceId: t.stripePriceId, name: t.name };
+  for (const [id, t] of Object.entries(tiers)) {
+    const prices = [].concat(t.stripePriceId ?? []).flatMap((p) => String(p).split(',')).map((p) => p.trim()).filter(Boolean);
+    if (prices.length) plans[id] = { ref: prices[0], priceId: prices, name: t.name };
+  }
   return plans;
 }
 
