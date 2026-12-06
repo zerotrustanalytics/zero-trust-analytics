@@ -22,7 +22,8 @@ export default async function handler(req, context) {
   if (!ctx) return json({ skipped: 'STRIPE_SECRET_KEY not set' }, 200);
 
   try {
-    await ensureMigrated(ctx);
+    const migration = await ensureMigrated(ctx);   // the one place a request path runs the migration: scheduled / secret-keyed
+    if (migration.failed.length) logger.warn('Billing migration: some accounts were skipped', { failed: migration.failed });
     const out = await ctx.billing.syncAll();
     if (out.failed.length) logger.warn('Stripe sync: some accounts failed', { failed: out.failed });
     logger.info('Stripe sync finished', { synced: out.synced.length, failed: out.failed.length });

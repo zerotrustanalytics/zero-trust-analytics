@@ -1,6 +1,6 @@
 import { authenticateRequest, corsPreflightResponse, successResponse, Errors, getSecurityHeaders } from './lib/auth.js';
 import { createFunctionLogger } from './lib/logger.js';
-import { getBilling, ensureMigrated } from './lib/billing.js';
+import { getBilling, adoptAccount, billingOrgId, normalizeEmail } from './lib/billing.js';
 import { billingErrorResponse, notConfigured } from './lib/billing-http.js';
 
 export default async function handler(req, context) {
@@ -31,13 +31,20 @@ export default async function handler(req, context) {
   try {
     const ctx = getBilling();
     if (!ctx) return notConfigured(origin);
-    await ensureMigrated(ctx);
 
     const userEmail = auth.user.email;
     let url = null;
     if (userEmail) {
+      await adoptAccount(ctx, userEmail, { logger });   // only this authenticated account
+      const orgId = billingOrgId(userEmail);
+      // The record must belong to the caller: its org id is the caller's own, and the email it maps back to is theirs.
+      const owner = await ctx.accounts.emailOf(orgId);
+      if (owner && normalizeEmail(owner) !== normalizeEmail(userEmail)) {
+        logger.warn('Portal refused - billing record belongs to another account', { userId: auth.user.id });
+        return Errors.forbidden('Access denied', origin);
+      }
       try {
-        url = await ctx.billing.portal(userEmail, {
+        url = await ctx.billing.portal(orgId, {
           returnUrl: `${process.env.URL || 'https://app.ztas.io'}/dashboard/`
         });
       } catch (err) {

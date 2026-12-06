@@ -73,3 +73,6 @@ roadmap.md
 BRANDING*.md
 PRODUCT.md
 generate-branding-assets.*
+
+# Installed dependencies, at any depth
+**/node_modules

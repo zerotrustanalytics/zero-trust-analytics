@@ -1,6 +1,6 @@
 import { authenticateRequest, corsPreflightResponse, successResponse, Errors, getSecurityHeaders } from './lib/auth.js';
 import { createFunctionLogger } from './lib/logger.js';
-import { getBilling, ensureMigrated } from './lib/billing.js';
+import { getBilling, adoptAccount, billingOrgId } from './lib/billing.js';
 import { billingErrorResponse, notConfigured } from './lib/billing-http.js';
 
 /**
@@ -26,8 +26,8 @@ export default async function handler(req, context) {
 
     const ctx = getBilling();
     if (!ctx) return notConfigured(origin);
-    await ensureMigrated(ctx);
-    const { status, applied } = await ctx.billing.confirm(auth.user.email, sessionId);
+    await adoptAccount(ctx, auth.user.email, { logger });   // only this authenticated account
+    const { status, applied } = await ctx.billing.confirm(billingOrgId(auth.user.email), sessionId);
     return successResponse({ status: status.status, plan: status.plan, applied }, 200, origin);
   } catch (err) {
     logger.error('Stripe confirm failed', err, { userId: auth.user.id });
