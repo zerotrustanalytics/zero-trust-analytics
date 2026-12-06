@@ -1,5 +1,5 @@
 import { createFunctionLogger } from './lib/logger.js';
-import { getBilling, ensureMigrated } from './lib/billing.js';
+import { getBilling } from './lib/billing.js';
 import { BillingError } from '../../vendor/launchkit/billing.js';
 
 const json = (body, status = 200) =>
@@ -20,9 +20,9 @@ export default async function handler(req, context) {
   }
 
   try {
-    // The signature covers the exact bytes: read the body raw, before anything parses it.
+    // The signature covers the exact bytes: read the body raw, before anything parses it. handleWebhook verifies it
+    // before it touches the store, and nothing here migrates or adopts anything.
     const raw = new Uint8Array(await req.arrayBuffer());
-    await ensureMigrated(ctx);
     const out = await ctx.billing.handleWebhook(raw, req.headers.get('stripe-signature'));
     logger.info('Webhook processed', { eventType: out.type, handled: out.handled, duplicate: !!out.duplicate, ignored: out.ignored });
     return json({ received: true });

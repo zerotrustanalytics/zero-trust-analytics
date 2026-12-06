@@ -2,9 +2,8 @@ import { authenticateRequest, corsPreflightResponse, successResponse, Errors, ge
 import { getUser, getUserById } from './lib/storage.js';
 import { createFunctionLogger } from './lib/logger.js';
 import { Config } from './lib/config.js';
-import { getBilling, ensureMigrated, ztaCheckoutExtra } from './lib/billing.js';
+import { getBilling, adoptAccount, billingOrgId, ztaCheckoutExtra } from './lib/billing.js';
 import { billingErrorResponse, notConfigured } from './lib/billing-http.js';
-import { keyPart } from '../../vendor/launchkit/store.js';
 
 export default async function handler(req, context) {
   const logger = createFunctionLogger('stripe-checkout', req, context);
@@ -75,25 +74,26 @@ export default async function handler(req, context) {
     const ctx = getBilling();
     if (!ctx) return notConfigured(origin);
     const { billing, kv } = ctx;
-    await ensureMigrated(ctx);
+    const orgId = await ctx.accounts.register(customerEmail);
+    await adoptAccount(ctx, customerEmail, { logger });   // only this authenticated account
 
     // Already on this plan: say so. (A different plan is changed in the billing portal; launchkit refuses a second
     // live subscription, which is what stops a customer paying for two.)
-    const current = await billing.status(customerEmail);
+    const current = await billing.status(orgId);
     if (['active', 'trialing'].includes(current.status) && current.plan === selectedPlan) {
       logger.warn('Checkout failed - already subscribed to this plan', { userId: user?.id, plan: selectedPlan });
       return Errors.badRequest('Already subscribed to this plan. Use the billing portal to manage your subscription.');
     }
 
     // So a first-time (gatekeep/Clerk) customer's webhook can create their user record with their own id.
-    if (auth.user.id) await kv.set(`profiles/${keyPart(customerEmail)}`, { userId: auth.user.id });
+    if (auth.user.id) await kv.set(`profiles/${orgId}`, { userId: auth.user.id });
 
     logger.info('Creating Stripe checkout session', { userId: auth.user.id, plan: selectedPlan, email: customerEmail });
 
     const base = process.env.URL || 'https://app.ztas.io';
     let url;
     try {
-      url = await billing.checkout(customerEmail, {
+      url = await billing.checkout(orgId, {
         planId: selectedPlan,
         customerEmail,
         extra: ztaCheckoutExtra(customerEmail, selectedPlan),

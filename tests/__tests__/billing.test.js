@@ -65,7 +65,7 @@ const { getStore } = await import('../../netlify/functions/lib/blob-store.js');
 const { getUser, getUserStatus } = await import('../../netlify/functions/lib/storage.js');
 const { effectivePlan } = await import('../../netlify/functions/lib/config.js');
 const billingLib = await import('../../netlify/functions/lib/billing.js');
-const { migrateUsers, getBilling, resetBilling } = billingLib;
+const { migrateUsers, getBilling, resetBilling, billingOrgId, ztaPlans } = billingLib;
 const checkoutFn = (await import('../../netlify/functions/stripe-checkout.js')).default;
 const portalFn = (await import('../../netlify/functions/stripe-portal.js')).default;
 const webhookFn = (await import('../../netlify/functions/stripe-webhook.js')).default;
@@ -73,6 +73,7 @@ const confirmFn = (await import('../../netlify/functions/stripe-confirm.js')).de
 const syncFn = (await import('../../netlify/functions/stripe-sync.js')).default;
 
 const EMAIL = 'buyer@example.com';
+const ORG = billingOrgId(EMAIL);
 const now = () => Math.floor(Date.now() / 1000);
 const post = (path, body, headers = {}) => new Request(`https://zta.test${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
 const callCheckout = (plan) => checkoutFn(post('/api/stripe/checkout', plan ? { plan } : {}), {});
@@ -122,7 +123,7 @@ describe('billing over launchkit', () => {
       expect((await res.json()).url).toMatch(/^https:\/\/checkout\.stripe\.com\/c\/cs_test_/);
       const p = [...fake.sessions.values()][0].params;
       expect(p).toMatchObject({
-        mode: 'subscription', payment_method_types: ['card'], customer_email: EMAIL, client_reference_id: EMAIL,
+        mode: 'subscription', payment_method_types: ['card'], customer_email: EMAIL, client_reference_id: ORG,
         line_items: [{ price: 'price_test_growth', quantity: 1 }],
         cancel_url: 'https://zta.test/dashboard/billing?canceled=true',
         metadata: { email: EMAIL, plan: 'growth' },
@@ -283,14 +284,14 @@ describe('billing over launchkit', () => {
       await deliver(completed(sessionId));
       expect(effectivePlan(await getUser(EMAIL))).toBe('scale');
       expect(getUserStatus(await getUser(EMAIL))).toMatchObject({ status: 'active', plan: 'scale', canAccess: true });
-      expect(await getBilling().billing.canUse(EMAIL)).toBe(true);
+      expect(await getBilling().billing.canUse(ORG)).toBe(true);
 
       await deliver(event('customer.subscription.updated', { ...sub, status: 'past_due' }, now() + 10));
       expect(getUserStatus(await getUser(EMAIL)).canAccess).toBe(false); // same as before: only 'active' passes
 
       await deliver(event('customer.subscription.deleted', { ...sub, status: 'canceled' }, now() + 20));
       expect(effectivePlan(await getUser(EMAIL))).toBe('free');
-      expect(await getBilling().billing.canUse(EMAIL)).toBe(false);
+      expect(await getBilling().billing.canUse(ORG)).toBe(false);
     });
 
     it('a plan change in the portal moves the user to the new plan', async () => {
@@ -376,26 +377,29 @@ describe('billing over launchkit', () => {
       await users().setJSON('never@example.com', { id: 'user_never', email: 'never@example.com', plan: 'free', subscription: null });
       await users().set('user_id_map_user_old', 'old@example.com');
     };
+    const OLD = billingOrgId('old@example.com');
     const oldSub = (over = {}) => ({ id: 'sub_old', customer: 'cus_old', status: 'active', created: 1700000000, current_period_start: now(), current_period_end: now() + 86400 * 30, cancel_at_period_end: false, items: { data: [{ price: { id: 'price_test_growth' }, quantity: 1 }] }, metadata: {}, ...over });
 
     it('moves existing subscriptions into billing, leaves users alone, and is idempotent', async () => {
       await seed();
       const kv = billingLib.blobKv();
       const before = JSON.stringify(await getUser('old@example.com'));
-      expect((await migrateUsers({ billing: getBilling().billing })).sort()).toEqual(['lapsed@example.com', 'old@example.com']);
-      expect(await kv.get('orgs/old@example.com')).toMatchObject({ orgId: 'old@example.com', customerId: 'cus_old', subscriptionId: 'sub_old', plan: 'growth', status: 'active' });
-      expect(await kv.get('customers/cus_old')).toBe('old@example.com');
-      expect(await kv.get('orgs/lapsed@example.com')).toMatchObject({ status: 'canceled' });
-      expect(await kv.get('orgs/never@example.com')).toBeNull();
+      const out = await migrateUsers({ billing: getBilling().billing, accounts: getBilling().accounts });
+      expect(out.migrated.sort()).toEqual(['lapsed@example.com', 'old@example.com']);
+      expect(out.failed).toEqual([]);
+      expect(await kv.get(`orgs/${OLD}`)).toMatchObject({ orgId: OLD, customerId: 'cus_old', subscriptionId: 'sub_old', plan: 'growth', status: 'active' });
+      expect(await kv.get('customers/cus_old')).toBe(OLD);
+      expect(await kv.get(`orgs/${billingOrgId('lapsed@example.com')}`)).toMatchObject({ status: 'canceled' });
+      expect(await kv.get(`orgs/${billingOrgId('never@example.com')}`)).toBeNull();
       expect(JSON.stringify(await getUser('old@example.com'))).toBe(before);
-      expect(await migrateUsers({ billing: getBilling().billing })).toEqual([]);
-      expect(await getBilling().billing.status('old@example.com')).toMatchObject({ plan: 'growth', status: 'active' });
+      expect((await migrateUsers({ billing: getBilling().billing, accounts: getBilling().accounts })).migrated).toEqual([]);
+      expect(await getBilling().billing.status(OLD)).toMatchObject({ plan: 'growth', status: 'active' });
     });
 
     it('an existing customer keeps their subscription: the next webhook finds them, with no grants twice', async () => {
       await seed();
       fake.subs.set('sub_old', oldSub({ status: 'past_due' }));
-      // No explicit migrate call: the webhook path migrates on first use.
+      await migrateUsers({ billing: getBilling().billing, accounts: getBilling().accounts });   // the script / scheduled sync
       expect((await deliver(event('customer.subscription.updated', oldSub({ status: 'past_due' })))).status).toBe(200);
       expect(await getUser('old@example.com')).toMatchObject({ plan: 'growth', subscription: { status: 'past_due', customerId: 'cus_old', subscriptionId: 'sub_old' } });
 
@@ -428,6 +432,122 @@ describe('billing over launchkit', () => {
       const p = [...fake.sessions.values()][0].params;
       expect(p.customer).toBe('cus_lapsed');
       expect(p.customer_email).toBeUndefined();
+    });
+  });
+  describe('org ids, request paths and migration safety', () => {
+    const PLUS = 'john+zta@outlook.com';
+    const UNDER = 'john_zta@outlook.com';
+    const seedOld = async () => {
+      await users().setJSON('old@example.com', { id: 'user_old', email: 'old@example.com', plan: 'growth', subscription: { status: 'active', plan: 'growth', customerId: 'cus_old', subscriptionId: 'sub_old' } });
+      await users().setJSON('other@example.com', { id: 'user_other', email: 'other@example.com', plan: 'starter', subscription: { status: 'active', plan: 'starter', customerId: 'cus_other', subscriptionId: 'sub_other' } });
+    };
+
+    it('lookalike emails get different org ids and different billing records', async () => {
+      expect(billingOrgId(PLUS)).not.toBe(billingOrgId(UNDER));
+      expect(billingOrgId('  John+ZTA@Outlook.com ')).toBe(billingOrgId(PLUS)); // trimmed + lowercased
+      authResult = { user: { id: 'u_plus', email: PLUS } };
+      const { sessionId } = await buy('starter');
+      await deliver(completed(sessionId));
+      const kv = billingLib.blobKv();
+      expect(await kv.get(`orgs/${billingOrgId(PLUS)}`)).toMatchObject({ status: 'active', plan: 'starter' });
+      expect(await kv.get(`orgs/${billingOrgId(UNDER)}`)).toBeNull();
+      expect(await getUser(PLUS)).toMatchObject({ plan: 'starter' });
+      expect(await getUser(UNDER)).toBeNull();
+    });
+
+    it('the portal never opens another customer\'s portal, even for a lookalike email', async () => {
+      authResult = { user: { id: 'u_plus', email: PLUS } };
+      const { sessionId } = await buy('starter');
+      await deliver(completed(sessionId));
+
+      authResult = { user: { id: 'u_under', email: UNDER } };
+      const res = await portalFn(post('/api/stripe/portal', {}), {});
+      expect(res.status).toBe(400);
+      expect(fake.calls.portal).toEqual([]);
+
+      // A corrupted account mapping that points the lookalike's org id at the wrong email is refused outright.
+      await billingLib.blobKv().set(`accounts/${billingOrgId(UNDER)}`, { email: PLUS });
+      const bad = await portalFn(post('/api/stripe/portal', {}), {});
+      expect(bad.status).toBe(403);
+      expect(fake.calls.portal).toEqual([]);
+
+      authResult = { user: { id: 'u_plus', email: PLUS } };
+      expect((await portalFn(post('/api/stripe/portal', {}), {})).status).toBe(200);
+      expect(fake.calls.portal.length).toBe(1);
+    });
+
+    it('the webhook does no store work before the signature is checked, and never migrates', async () => {
+      await seedOld();
+      const kv = billingLib.blobKv();
+      const evt = event('customer.created', { id: 'cus_x' });
+      expect((await deliver(evt, { secret: 'whsec_' + 'c'.repeat(32) })).status).toBe(400);
+      expect(await kv.list('')).toEqual([]);
+      expect((await deliver(evt)).status).toBe(200);
+      expect((await kv.list('')).filter((k) => k.startsWith('orgs/') || k.startsWith('accounts/') || k === 'meta/users-migrated')).toEqual([]);
+    });
+
+    it('a request adopts only the signed-in account, after auth, and never marks the migration done', async () => {
+      await seedOld();
+      const kv = billingLib.blobKv();
+      authResult = { error: 'Unauthorized', status: 401 };
+      expect((await portalFn(post('/api/stripe/portal', {}), {})).status).toBe(401);
+      expect(await kv.list('orgs/')).toEqual([]);
+
+      authResult = { user: { id: 'user_old', email: 'old@example.com' } };
+      expect((await portalFn(post('/api/stripe/portal', {}), {})).status).toBe(200);
+      expect(await kv.list('orgs/')).toEqual([`orgs/${billingOrgId('old@example.com')}`]);
+      expect(await kv.get('meta/users-migrated')).toBeNull();
+    });
+
+    it('one conflicting account does not block the others', async () => {
+      await seedOld();
+      // A third user claims old's Stripe customer: a 409 on adopt.
+      await users().setJSON('dup@example.com', { id: 'user_dup', email: 'dup@example.com', plan: 'growth', subscription: { status: 'active', plan: 'growth', customerId: 'cus_old', subscriptionId: 'sub_dup' } });
+      const warnings = [];
+      const out = await migrateUsers({ billing: getBilling().billing, accounts: getBilling().accounts, logger: { warn: (...a) => warnings.push(a) } });
+      expect(out.migrated.sort()).toEqual(['old@example.com', 'other@example.com']);
+      expect(out.failed).toEqual([expect.objectContaining({ email: 'dup@example.com', code: 'conflict' })]);
+      expect(warnings.length).toBe(1);
+
+    });
+
+    it('the scheduled sync migrates (once), collecting failures', async () => {
+      await seedOld();
+      await users().setJSON('dup@example.com', { id: 'user_dup', email: 'dup@example.com', plan: 'growth', subscription: { status: 'active', plan: 'growth', customerId: 'cus_old', subscriptionId: 'sub_dup' } });
+      fake.subs.set('sub_old', { id: 'sub_old', customer: 'cus_old', status: 'active', created: 1700000000, current_period_start: now(), current_period_end: now() + 86400, cancel_at_period_end: false, items: { data: [{ price: { id: 'price_test_growth' }, quantity: 1 }] }, metadata: {} });
+      fake.subs.set('sub_other', { id: 'sub_other', customer: 'cus_other', status: 'active', created: 1700000000, current_period_start: now(), current_period_end: now() + 86400, cancel_at_period_end: false, items: { data: [{ price: { id: 'price_test_starter' }, quantity: 1 }] }, metadata: {} });
+      const res = await syncFn(post('/x', {}), { triggerType: 'scheduled' });
+      expect(res.status).toBe(200);
+      const kv = billingLib.blobKv();
+      expect(await kv.get(`orgs/${billingOrgId('old@example.com')}`)).toMatchObject({ status: 'active' });
+      expect(await kv.get(`orgs/${billingOrgId('other@example.com')}`)).toMatchObject({ status: 'active' });
+      expect(await kv.get(`orgs/${billingOrgId('dup@example.com')}`)).toBeNull();
+      expect(await kv.get('meta/users-migrated')).toMatchObject({ count: 2, failed: 1 });
+    });
+
+    it('a tier may list several price ids: old and new both count, the first is sold', async () => {
+      const plans = ztaPlans({ starter: { name: 'Starter', stripePriceId: 'price_new, price_old' }, free: { name: 'Free', stripePriceId: null } });
+      expect(plans).toEqual({ starter: { ref: 'price_new', priceId: ['price_new', 'price_old'], name: 'Starter' } });
+      expect(ztaPlans({ a: { stripePriceId: 'p1' } }).a).toMatchObject({ ref: 'p1', priceId: ['p1'] });
+
+      const ctx = billingLib.createZtaBilling({ stripe: fakeStripe, plans, webhookSecret: SECRET, bindingSecret: 'b'.repeat(40) });
+      const orgId = await ctx.accounts.register(EMAIL);
+      await ctx.billing.checkout(orgId, { planId: 'starter', customerEmail: EMAIL, successUrl: 'https://zta.test/ok', cancelUrl: 'https://zta.test/no' });
+      const sessionId = [...fake.sessions.keys()].pop();
+      expect(fake.sessions.get(sessionId).params.line_items[0].price).toBe('price_new');
+
+      const sub = pay(sessionId, { price: 'price_old' });   // subscribed before the price change
+      const send = async (evt) => { const body = JSON.stringify(evt); return ctx.billing.handleWebhook(new TextEncoder().encode(body), await signWebhook(body, SECRET)); };
+      await send(completed(sessionId));
+      expect(await getUser(EMAIL)).toMatchObject({ plan: 'starter', subscription: { status: 'active' } });
+
+      // old price: status updates still apply
+      await send(event('customer.subscription.updated', { ...sub, status: 'past_due' }, now() + 10));
+      expect((await getUser(EMAIL)).subscription.status).toBe('past_due');
+      // moved to the new price: still the same tier, updates still apply
+      const moved = { ...sub, status: 'active', items: { data: [{ price: { id: 'price_new' }, quantity: 1 }] } };
+      await send(event('customer.subscription.updated', moved, now() + 20));
+      expect(await getUser(EMAIL)).toMatchObject({ plan: 'starter', subscription: { status: 'active' } });
     });
   });
 });
