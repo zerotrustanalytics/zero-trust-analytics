@@ -600,7 +600,7 @@ Plans, amounts, where each Stripe price id comes from (the `STRIPE_PRICE_*` vari
 `metadata: { email, plan }`) and the webhook path live in one file: [`billing.config.mjs`](billing.config.mjs). The user-record
 mirror, renewals and the `orgExists` check are app code in `netlify/functions/lib/billing.js`. Plan limits stay in `lib/config.js`.
 
-Edit the config, then check it against Stripe with the **test** key, using the launchkit CLI (`LAUNCHKIT_CLI`, default `../../launchkit/bin/launchkit.js`):
+Edit the config, then check it against Stripe with the **test** key, using the launchkit CLI. It lives outside this repo, so point `LAUNCHKIT_CLI` at its `bin/launchkit.js` explicitly (there is no default path), checked out at the commit named in `vendor/launchkit/VERSION`. The adopt-only proof in the test suite is opt-in too: `LAUNCHKIT_CLI_TESTS=1 LAUNCHKIT_CLI=... npm test`.
 
 ```bash
 npm run billing:doctor                                # offline: config + env

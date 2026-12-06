@@ -1,1 +1,2 @@
 launchkit feat/billing-config @ ff7b833 (billing.js, crypto.js, store.js, billing-config.js, billing-http.js and their .d.ts copied unchanged from src/. Do not edit here: fix in launchkit and re-copy.)
+CLI (billing:sync / billing:doctor and the opt-in adopt-only test): launchkit/bin/launchkit.js at the same commit (ff7b833); set LAUNCHKIT_CLI explicitly, there is no default path.

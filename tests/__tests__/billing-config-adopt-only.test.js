@@ -3,9 +3,9 @@
  * ZTA's CURRENT live products and prices (four hand-made monthly prices at $9 / $19 / $49 / $99, key-less, one webhook endpoint)
  * makes only GETs, creates nothing, archives nothing, reports no drift, and finds each price by the id in STRIPE_PRICE_*.
  *
- * It runs the real launchkit CLI (a child process) against a fake Stripe on localhost. The CLI is not vendored into the app: it is
- * found at $LAUNCHKIT_CLI or ../../launchkit/bin/launchkit.js (the kit checkout next to this repo's parent). Without it the tests
- * are skipped and say so. Nothing leaves the machine.
+ * It runs the real launchkit CLI (a child process) against a fake Stripe on localhost. The CLI is not vendored into the app and lives
+ * outside this repo, so the test is opt-in: set LAUNCHKIT_CLI_TESTS=1 and LAUNCHKIT_CLI=/path/to/launchkit/bin/launchkit.js (checked
+ * out at the commit named in vendor/launchkit/VERSION). Otherwise it is skipped and says so. No sibling-path guessing. Nothing leaves the machine.
  */
 import { spawn } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
@@ -16,9 +16,10 @@ import { fakeStripe } from '../fixtures/launchkit/fake-stripe.js';
 import { REQUIRED_EVENTS } from '../../vendor/launchkit/billing-config.js';
 
 const REPO = resolve(fileURLToPath(new URL('../..', import.meta.url)));
-const CLI = process.env.LAUNCHKIT_CLI ? resolve(process.env.LAUNCHKIT_CLI) : resolve(REPO, '../../launchkit/bin/launchkit.js');
-const have = existsSync(CLI);
-if (!have) console.warn(`billing-config-adopt-only: launchkit CLI not found at ${CLI}; set LAUNCHKIT_CLI to run the adopt-only proof`);
+const optIn = process.env.LAUNCHKIT_CLI_TESTS === '1';
+const CLI = process.env.LAUNCHKIT_CLI ? resolve(process.env.LAUNCHKIT_CLI) : null;
+const have = optIn && !!CLI && existsSync(CLI);
+if (!have) console.warn('billing-config-adopt-only: skipped. To run the adopt-only proof set LAUNCHKIT_CLI_TESTS=1 and LAUNCHKIT_CLI=/path/to/launchkit/bin/launchkit.js (commit in vendor/launchkit/VERSION)');
 const run = have ? describe : describe.skip;
 
 const TIERS = [['starter', 'Starter', 900], ['growth', 'Growth', 1900], ['business', 'Business', 4900], ['scale', 'Scale', 9900]];
@@ -62,7 +63,9 @@ run('billing sync --adopt-only --dry-run against the app\'s live Stripe account'
     const before = JSON.stringify(db);
     const from = f.calls.length;
 
-    const env = { STRIPE_SECRET_KEY: 'sk_test_synctest1234abcd', STRIPE_API_BASE: f.url, STRIPE_WEBHOOK_SECRET: WH, BILLING_BINDING_SECRET: BIND, BILLING_PUBLIC_URL: 'https://zta.example.com',
+    const env = {
+      STRIPE_SECRET_KEY: 'sk_test_synctest1234abcd', // mycelium:allow-key (fake: only ever sent to the local fake Stripe at STRIPE_API_BASE)
+      STRIPE_API_BASE: f.url, STRIPE_WEBHOOK_SECRET: WH, BILLING_BINDING_SECRET: BIND, BILLING_PUBLIC_URL: 'https://zta.example.com',
       ...Object.fromEntries(TIERS.map(([k]) => [`STRIPE_PRICE_${k.toUpperCase()}`, `price_zta_${k}`])) };
     const r = await cli(['billing', 'sync', dir, '--dry-run', '--adopt-only'], { cwd: dir, env });
 
