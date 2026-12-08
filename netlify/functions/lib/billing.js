@@ -2,8 +2,8 @@
  * BILLING (launchkit/billing over ZTA)
  * ====================================
  * The Stripe work itself (checkout, portal, verified + idempotent webhook, pull sync) is launchkit/billing,
- * vendored unchanged in vendor/launchkit. This file is the thin layer: ZTA's plans, a store for launchkit,
- * and the adapter that keeps the user record (`user.plan`, `user.subscription`) in step with the subscription.
+ * vendored unchanged in vendor/launchkit. ZTA's plans, prices and checkout extras live in billing.config.mjs (repo root).
+ * This file is the thin layer: a store for launchkit, and the adapter that keeps the user record (`user.plan`, `user.subscription`) in step with the subscription.
  *
  * The user record stays the app's entitlement: getUserStatus() and the plan limits read it exactly as before.
  * Billing's own state lives in the `billing` blob store (orgs/, customers/, events/, sessions/, pending/, ...).
@@ -11,11 +11,11 @@
  * characters outside [A-Za-z0-9._@-] to '_' in its keys, so raw emails like 'a+b@x.com' and 'a_b@x.com' would share
  * one record. `accounts/<orgId>` in the billing store maps the hash back to the email that the user record is keyed by.
  */
-import { createBilling, createStripeRest } from '../../../vendor/launchkit/billing.js';
+import { createBillingFromConfig } from '../../../vendor/launchkit/billing-config.js';
 import { createHash } from 'node:crypto';
 import { getStore } from './blob-store.js';
-import { Config } from './config.js';
 import { getUser } from './storage.js';
+import { configFor, soldPlanIds } from '../../../billing.config.mjs';
 
 export const BILLING_STORE = 'billing';
 const USERS_STORE = 'users';
@@ -31,23 +31,12 @@ export function blobKv(name = BILLING_STORE) {
   };
 }
 
+/** The plan ids billing sells (from billing.config.mjs): those with a price id set. */
+export const ztaPlanIds = (source = process.env) => soldPlanIds(source);
+
 /** The collision-free billing org id for an account: hex SHA-256 of its trimmed, lowercased email. */
 export const normalizeEmail = (email) => String(email ?? '').trim().toLowerCase();
 export const billingOrgId = (email) => createHash('sha256').update(normalizeEmail(email)).digest('hex');
-
-/**
- * Plans for launchkit: every paid tier that has a Stripe price. No seats: ZTA plans are priced on events.
- * A tier may list several price ids (comma-separated, or an array): the first is the one sold at checkout, all of them
- * count as the tier, so subscribers on an old price keep their plan after the price changes.
- */
-export function ztaPlans(tiers = Config.pricing.tiers) {
-  const plans = {};
-  for (const [id, t] of Object.entries(tiers)) {
-    const prices = [].concat(t.stripePriceId ?? []).flatMap((p) => String(p).split(',')).map((p) => p.trim()).filter(Boolean);
-    if (prices.length) plans[id] = { ref: prices[0], priceId: prices, name: t.name };
-  }
-  return plans;
-}
 
 // Legacy `user.subscription.status` values the rest of the app reads.
 const legacyStatus = (s) => (s === 'trialing' ? 'active' : s);
@@ -119,32 +108,34 @@ export function userAccounts(kv) {
   };
 }
 
-/** What the old checkout sent besides billing's own fields: card only, and who and what, as session metadata. Pass as `checkout({ extra })`. */
-export const ztaCheckoutExtra = (email, planId) => ({ payment_method_types: ['card'], metadata: { email, plan: planId } });
-
-/** Build ZTA's billing. Everything injectable so tests run against a fake Stripe and a memory store. */
-export function createZtaBilling({ kv = blobKv(), stripe, secretKey = process.env.STRIPE_SECRET_KEY, webhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim(), bindingSecret = process.env.BILLING_BINDING_SECRET?.trim(), plans = ztaPlans(), now } = {}) {
+/**
+ * Build ZTA's billing from billing.config.mjs. Everything injectable so tests run against a fake Stripe and a memory store.
+ * Null when no plan has a price (no STRIPE_PRICE_* set): there is nothing to sell, and the functions answer "not configured".
+ */
+export function createZtaBilling({ kv = blobKv(), provider, env = process.env, webhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim(), bindingSecret = process.env.BILLING_BINDING_SECRET?.trim(), now } = {}) {
+  const plans = ztaPlanIds(env);
+  if (!plans.length) return null;
   const accounts = userAccounts(kv);
-  const billing = createBilling({
+  const billing = createBillingFromConfig(configFor(env), {   // only plans whose STRIPE_PRICE_* is set are sold
     store: kv,
-    stripe: stripe || createStripeRest({ secretKey }),
+    env,
+    ...(provider ? { provider } : {}),
     orgExists: (orgId) => accounts.exists(orgId),
-    plans,
     entitlements: { onChange: (change) => accounts.mirrorUser(change) },
     onPeriod: ({ orgId, period }) => accounts.renewUser(orgId, period.end),
-    webhookSecret: webhookSecret || null,
-    bindingSecret: bindingSecret || null,   // >= 32 chars: billing signs the account into each checkout it creates
+    webhookSecret: webhookSecret || undefined,
+    bindingSecret: bindingSecret || undefined,   // >= 32 chars: billing signs the account into each checkout it creates
     ...(now ? { now } : {}),
   });
   return { billing, kv, accounts, plans };
 }
 
 let shared = null;
-/** The process-wide billing for the functions. Null until STRIPE_SECRET_KEY is set. */
+/** The process-wide billing for the functions. Null until STRIPE_SECRET_KEY is set and at least one STRIPE_PRICE_* is. */
 export function getBilling() {
   if (!shared) {
     if (!process.env.STRIPE_SECRET_KEY) return null;
-    shared = createZtaBilling();
+    shared = createZtaBilling();   // null when no plan has a price
   }
   return shared;
 }
@@ -171,7 +162,7 @@ async function adoptUser({ billing, accounts, email, user, plans }) {
   await billing.adopt(orgId, {
     customerRef: old.customerId ?? null,
     subscriptionRef: old.subscriptionId ?? null,
-    planId: plans[wanted] ? wanted : Object.keys(plans)[0],
+    planId: plans.includes(wanted) ? wanted : plans[0],
     status,
     periodEnd: old.currentPeriodEnd ? Date.parse(old.currentPeriodEnd) || null : null,
   });
@@ -185,7 +176,7 @@ async function adoptUser({ billing, accounts, email, user, plans }) {
  * event restores it. One bad account (a conflict, an unknown plan) is collected in `failed` and never stops the rest.
  * Returns { migrated: [email], failed: [{ email, code, message }] }.
  */
-export async function migrateUsers({ billing, accounts, kv = blobKv(), usersStore = getStore({ name: USERS_STORE, consistency: 'strong' }), plans = ztaPlans(), logger = console } = {}) {
+export async function migrateUsers({ billing, accounts, kv = blobKv(), usersStore = getStore({ name: USERS_STORE, consistency: 'strong' }), plans = ztaPlanIds(), logger = console } = {}) {
   const acc = accounts ?? userAccounts(kv);
   const migrated = [];
   const failed = [];
@@ -209,7 +200,7 @@ export async function migrateUsers({ billing, accounts, kv = blobKv(), usersStor
  * yet. Call it only after the request is authenticated and only with that request's own email. Never throws: a
  * conflicting record is logged and the request carries on without the old subscription.
  */
-export async function adoptAccount(ctx, email, { plans = ctx.plans ?? ztaPlans(), logger = console } = {}) {
+export async function adoptAccount(ctx, email, { plans = ctx.plans ?? ztaPlanIds(), logger = console } = {}) {
   try {
     const user = await getUser(email);
     return await adoptUser({ billing: ctx.billing, accounts: ctx.accounts, email, user, plans });

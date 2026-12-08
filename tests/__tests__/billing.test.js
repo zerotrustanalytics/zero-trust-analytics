@@ -45,7 +45,8 @@ const fakeStripe = {
   },
   async retrieveCheckoutSession(id) { return structuredClone(fake.sessions.get(id)); },
 };
-jest.unstable_mockModule('../../vendor/launchkit/billing.js', () => ({ ...realBilling, createStripeRest: () => fakeStripe }));
+jest.unstable_mockModule('../../vendor/launchkit/billing.js', () => ({ ...realBilling, // billing-config builds its provider from createStripeRest: hand it the fake wrapped as a provider (the same wrap createBilling({ stripe }) does)
+  createStripeRest: () => realBilling.stripeProvider(fakeStripe) }));
 
 // ---- auth
 let authResult = { user: { id: 'user_123', email: 'buyer@example.com' } };
@@ -65,7 +66,7 @@ const { getStore } = await import('../../netlify/functions/lib/blob-store.js');
 const { getUser, getUserStatus } = await import('../../netlify/functions/lib/storage.js');
 const { effectivePlan } = await import('../../netlify/functions/lib/config.js');
 const billingLib = await import('../../netlify/functions/lib/billing.js');
-const { migrateUsers, getBilling, resetBilling, billingOrgId, ztaPlans } = billingLib;
+const { migrateUsers, getBilling, resetBilling, billingOrgId } = billingLib;
 const checkoutFn = (await import('../../netlify/functions/stripe-checkout.js')).default;
 const portalFn = (await import('../../netlify/functions/stripe-portal.js')).default;
 const webhookFn = (await import('../../netlify/functions/stripe-webhook.js')).default;
@@ -526,13 +527,11 @@ describe('billing over launchkit', () => {
     });
 
     it('a tier may list several price ids: old and new both count, the first is sold', async () => {
-      const plans = ztaPlans({ starter: { name: 'Starter', stripePriceId: 'price_new, price_old' }, free: { name: 'Free', stripePriceId: null } });
-      expect(plans).toEqual({ starter: { ref: 'price_new', priceId: ['price_new', 'price_old'], name: 'Starter' } });
-      expect(ztaPlans({ a: { stripePriceId: 'p1' } }).a).toMatchObject({ ref: 'p1', priceId: ['p1'] });
-
-      const ctx = billingLib.createZtaBilling({ stripe: fakeStripe, plans, webhookSecret: SECRET, bindingSecret: 'b'.repeat(40) });
+      const env = { ...process.env, STRIPE_PRICE_STARTER: 'price_new, price_old' };
+      expect(billingLib.ztaPlanIds(env)).toContain('starter');
+      const ctx = billingLib.createZtaBilling({ provider: realBilling.stripeProvider(fakeStripe), env, webhookSecret: SECRET, bindingSecret: 'b'.repeat(40) });
       const orgId = await ctx.accounts.register(EMAIL);
-      await ctx.billing.checkout(orgId, { planId: 'starter', customerEmail: EMAIL, successUrl: 'https://zta.test/ok', cancelUrl: 'https://zta.test/no' });
+      await ctx.billing.checkout(orgId, { plan: 'starter', customerEmail: EMAIL, successUrl: 'https://zta.test/ok', cancelUrl: 'https://zta.test/no' });
       const sessionId = [...fake.sessions.keys()].pop();
       expect(fake.sessions.get(sessionId).params.line_items[0].price).toBe('price_new');
 
@@ -548,6 +547,26 @@ describe('billing over launchkit', () => {
       const moved = { ...sub, status: 'active', items: { data: [{ price: { id: 'price_new' }, quantity: 1 }] } };
       await send(event('customer.subscription.updated', moved, now() + 20));
       expect(await getUser(EMAIL)).toMatchObject({ plan: 'starter', subscription: { status: 'active' } });
+    });
+
+    it('with no STRIPE_PRICE_* set billing is simply not configured: 503 / 500 / skipped, never a crash', async () => {
+      const saved = Object.fromEntries(['STARTER', 'GROWTH', 'BUSINESS', 'SCALE'].map((t) => [t, process.env[`STRIPE_PRICE_${t}`]]));
+      for (const t of Object.keys(saved)) delete process.env[`STRIPE_PRICE_${t}`];
+      try {
+        resetBilling();
+        expect(getBilling()).toBeNull();
+        expect(billingLib.createZtaBilling()).toBeNull();
+        expect((await callCheckout('starter')).status).toBe(503);
+        const hook = await deliver(event('invoice.paid', {}));
+        expect(hook.status).toBe(500);
+        expect(await hook.json()).toEqual({ error: 'Webhook not configured' });
+        expect((await portalFn(post('/api/stripe/portal', {}), {})).status).toBe(503);
+        expect((await confirmFn(post('/api/stripe/confirm', { sessionId: 'cs_test_1' }), {})).status).toBe(503);
+        expect(await (await syncFn(post('/x', {}), { triggerType: 'scheduled' })).json()).toEqual({ skipped: 'STRIPE_SECRET_KEY not set' });
+      } finally {
+        for (const [t, v] of Object.entries(saved)) process.env[`STRIPE_PRICE_${t}`] = v;
+        resetBilling();
+      }
     });
   });
 });

@@ -13,13 +13,12 @@ export default async function handler(req, context) {
     return json({ error: 'Method not allowed' }, 405);
   }
 
-  const ctx = getBilling();
-  if (!ctx || !process.env.STRIPE_WEBHOOK_SECRET?.trim()) {
-    logger.error('Stripe billing is not configured (STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET)');
-    return json({ error: 'Webhook not configured' }, 500);
-  }
-
   try {
+    const ctx = getBilling();   // inside the try: a billing that cannot be built answers 500, it does not throw out of the handler
+    if (!ctx || !process.env.STRIPE_WEBHOOK_SECRET?.trim()) {
+      logger.error('Stripe billing is not configured (STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET / a STRIPE_PRICE_*)');
+      return json({ error: 'Webhook not configured' }, 500);
+    }
     // The signature covers the exact bytes: read the body raw, before anything parses it. handleWebhook verifies it
     // before it touches the store, and nothing here migrates or adopts anything.
     const raw = new Uint8Array(await req.arrayBuffer());
