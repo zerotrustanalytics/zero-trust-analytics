@@ -9,7 +9,8 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../
 
 /** Runs a tracker source file against a minimal fake browser and returns its global. */
 function load(file) {
-  const listeners = () => {};
+  const handlers = {};
+  const listeners = (type, fn) => { (handlers[type] = handlers[type] || []).push(fn); };
   const window = {
     addEventListener: listeners,
     location: { pathname: '/category/private', search: '', hostname: 'example.org' },
@@ -31,7 +32,7 @@ function load(file) {
     window, document, fetch, URLSearchParams, URL, setTimeout: () => 0, clearTimeout: () => {}, console, history: {},
     navigator: window.navigator, location: window.location,
   });
-  return { window, sent };
+  return { window, sent, handlers };
 }
 
 describe.each(['src/analytics.js', 'src/analytics.core.js'])('%s', (file) => {
@@ -39,6 +40,37 @@ describe.each(['src/analytics.js', 'src/analytics.core.js'])('%s', (file) => {
     const { window } = load(file);
     expect(window.zta).toBeUndefined();
     expect(typeof window.ZTA.track).toBe('function');
+  });
+});
+
+describe.each(['src/analytics.js', 'src/analytics.core.js'])('%s trackEvent', (file) => {
+  // Events as they leave the browser (the page is hidden to flush the queue).
+  const sendAll = (calls) => {
+    const loaded = load(file);
+    loaded.window.ZTA.init('site', { autoTrack: false, auto404: false, trackEngagement: false, trackOutboundLinks: false, trackFileDownloads: false, trackFormSubmissions: false });
+    calls(loaded.window.ZTA);
+    (loaded.handlers.pagehide || []).forEach((fn) => fn());
+    return loaded.sent;
+  };
+
+  it('treats trackEvent(name, properties) as track(name, properties), properties as the label', () => {
+    const [event] = sendAll((ZTA) => ZTA.trackEvent('download', { os: 'mac', from: '/', nested: { a: 1 } }));
+    expect(event).toMatchObject({ type: 'event', action: 'download', category: 'custom', label: 'os: mac, from: /' });
+  });
+
+  it('keeps a label, category and value given among the properties', () => {
+    const [event] = sendAll((ZTA) => ZTA.trackEvent('buy', { category: 'shop', label: 'Pro', value: 9, os: 'mac' }));
+    expect(event).toMatchObject({ action: 'buy', category: 'shop', label: 'Pro', value: 9 });
+  });
+
+  it('still takes the (category, action, label, value) form', () => {
+    const [event] = sendAll((ZTA) => ZTA.trackEvent('outbound', 'click', 'github.com', 2));
+    expect(event).toMatchObject({ category: 'outbound', action: 'click', label: 'github.com', value: 2 });
+  });
+
+  it('leaves track() properties out of the label', () => {
+    const [event] = sendAll((ZTA) => ZTA.track('block_load', { url: 'https://x.test/a' }));
+    expect(event.label).toBeNull();
   });
 });
 

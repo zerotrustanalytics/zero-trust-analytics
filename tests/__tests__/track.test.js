@@ -243,6 +243,36 @@ describe('Track Endpoint', () => {
       expect(data.success).toBe(true);
     });
 
+    it('stores trackEvent(name, properties) from older trackers under the name, not "[object Object]"', async () => {
+      const { default: handler } = await import('../../netlify/functions/track.js');
+      const { ingestEvents } = await import('../../netlify/functions/lib/turso.js');
+      ingestEvents.mockClear();
+
+      // What the tracker sent for ZTA.trackEvent('download', { os: 'mac' })
+      // before it understood that form: the properties as the action.
+      const req = toRequest({
+        method: 'POST',
+        headers: createHeaders({ origin: 'https://example.com', 'user-agent': 'Mozilla/5.0' }),
+        json: async () => ({
+          type: 'event',
+          siteId: 'site_test123',
+          category: 'download',
+          action: { os: 'mac', from: '/' },
+          label: null,
+          value: null
+        })
+      });
+
+      const response = await handler(req, { ip: '192.168.1.1' });
+      expect(response.status).toBe(200);
+
+      const [, records] = ingestEvents.mock.calls[0];
+      expect(records[0].event_type).toBe('download');
+      const payload = JSON.parse(records[0].payload);
+      expect(payload.event_name).toBe('download');
+      expect(JSON.parse(payload.event_data)).toEqual({ category: 'custom', label: 'os: mac, from: /', value: null });
+    });
+
     it('should track event values', async () => {
       const { default: handler } = await import('../../netlify/functions/track.js');
 

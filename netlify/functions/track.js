@@ -480,6 +480,20 @@ function cleanNumber(value, min, max) {
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : null;
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Event properties as a label: "os: mac, from: /". Only text, numbers and
+// booleans; the reserved keys are stored in their own fields.
+const PROP_KEYS_WITH_FIELDS = new Set(['category', 'label', 'value', 'amount', 'path']);
+function describeProps(props) {
+  return Object.entries(props)
+    .filter(([key, v]) => !PROP_KEYS_WITH_FIELDS.has(key) && ['string', 'number', 'boolean'].includes(typeof v) && v !== '')
+    .map(([key, v]) => `${key}: ${v}`)
+    .join(', ');
+}
+
 function normalizeRate(value) {
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 && n < 1 ? n : 1;
@@ -522,16 +536,25 @@ function parseEvent(data) {
       };
 
     case 'event': {
-      const name = cleanText(data.action, MAX_LEN.eventName) || 'custom_event';
+      // ZTA.trackEvent('download', { os: 'mac' }) — a name and properties
+      // given to the (category, action, label, value) form. Trackers before
+      // the fix sent the properties object as the action, which was stored
+      // as an event called "[object Object]".
+      const propsAsAction = isPlainObject(data.action);
+      const action = propsAsAction ? data.category : data.action;
+      const category = propsAsAction ? (data.action.category || 'custom') : data.category;
+      const label = propsAsAction ? (data.action.label || describeProps(data.action)) : data.label;
+      const value = propsAsAction ? (data.action.value ?? data.action.amount) : data.value;
+      const name = cleanText(typeof action === 'object' ? null : action, MAX_LEN.eventName) || 'custom_event';
       return {
         eventType: RESERVED_EVENT_TYPES.has(name) ? `custom_${name}` : name,
         payload: {
           page_path: cleanPath(data.path),
           event_name: name,
           event_data: JSON.stringify({
-            category: cleanText(data.category, MAX_LEN.category),
-            label: cleanText(data.label, MAX_LEN.label),
-            value: cleanNumber(data.value, -1e12, 1e12)
+            category: cleanText(typeof category === 'object' ? null : category, MAX_LEN.category),
+            label: cleanText(typeof label === 'object' ? null : label, MAX_LEN.label),
+            value: cleanNumber(value, -1e12, 1e12)
           })
         },
         meta: {}
