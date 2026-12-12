@@ -325,7 +325,9 @@ async function handleBatch(req, context, origin, siteId, events, logger, clientS
     // Full region name ("California"): bare codes collide across countries.
     'x-nf-client-connection-region': context.geo?.subdivision?.name || context.geo?.subdivision?.code || '',
     'x-region-code': context.geo?.subdivision?.code || '',
-    'x-city': context.geo?.city || ''
+    'x-city': context.geo?.city || '',
+    'x-latitude': String(context.geo?.latitude ?? ''),
+    'x-longitude': String(context.geo?.longitude ?? '')
   };
 
   // Use conversion rules from cached site (no duplicate fetch)

@@ -77,6 +77,7 @@ async function initSchema() {
 
   // Databases created before traffic_channel existed.
   await ensureTrafficChannelColumn();
+  await ensureCityLocationsTable();
 
   // === ROLLUP TABLES ===
 
@@ -275,6 +276,58 @@ function ensureTrafficChannelColumn() {
   return trafficChannelColumn;
 }
 
+// Where each city label ("Rocklin, CA, US") sits on the world map, to one
+// decimal place. Keyed by city, not site or visit: it is geography, holds
+// nothing about who visited, and is shared by every site's map.
+let cityLocationsTable = null;
+function ensureCityLocationsTable() {
+  if (!cityLocationsTable) {
+    cityLocationsTable = turso.execute(`
+      CREATE TABLE IF NOT EXISTS city_locations (
+        label TEXT PRIMARY KEY,
+        lat REAL NOT NULL,
+        lon REAL NOT NULL
+      )
+    `).catch((err) => {
+      cityLocationsTable = null; // retry next time
+      throw err;
+    });
+  }
+  return cityLocationsTable;
+}
+
+// Upserts for the distinct city points in a batch of records.
+function cityLocationStatements(events) {
+  const points = new Map();
+  for (const e of events) {
+    if (e.city_point) points.set(e.city_point.label, e.city_point);
+  }
+  return [...points.values()].map(({ label, lat, lon }) => ({
+    sql: `INSERT INTO city_locations (label, lat, lon) VALUES (?, ?, ?)
+          ON CONFLICT(label) DO UPDATE SET lat = excluded.lat, lon = excluded.lon`,
+    args: [label, lat, lon]
+  }));
+}
+
+// SQLite's default limit on ? parameters per statement is 999.
+const CITY_LOOKUP_CHUNK = 500;
+
+// Adds lat/lon to each city row that has a known location.
+async function withCityLocations(cities) {
+  if (cities.length === 0) return cities;
+  await ensureCityLocationsTable();
+  const located = new Map();
+  for (let i = 0; i < cities.length; i += CITY_LOOKUP_CHUNK) {
+    const labels = cities.slice(i, i + CITY_LOOKUP_CHUNK).map(c => c.name);
+    const result = await turso.execute({
+      sql: `SELECT label, lat, lon FROM city_locations WHERE label IN (${labels.map(() => '?').join(', ')})`,
+      args: labels
+    });
+    for (const row of result.rows) located.set(row.label, { lat: Number(row.lat), lon: Number(row.lon) });
+  }
+  return cities.map(c => (located.has(c.name) ? { ...c, ...located.get(c.name) } : c));
+}
+
 // Marketing channel of a pageview's payload, or null (see lib/channels.js).
 function channelOf(payload) {
   return classifyChannel({
@@ -409,7 +462,7 @@ async function listSitesWithEvents() {
 }
 
 async function ingestEvents(tableName, events) {
-  await ensureTrafficChannelColumn();
+  await Promise.all([ensureTrafficChannelColumn(), ensureCityLocationsTable()]);
   const eventsArray = Array.isArray(events) ? events : [events];
   const now = new Date();
   const date = now.toISOString().split('T')[0];
@@ -552,7 +605,7 @@ async function ingestEvents(tableName, events) {
   }
 
   // Execute all in a single batch
-  await turso.batch([...insertStatements, ...rollupStatements]);
+  await turso.batch([...insertStatements, ...rollupStatements, ...cityLocationStatements(eventsArray)]);
 
   // High scores. A failure here must not lose the events, which are stored.
   const sessionsBySite = new Map();
@@ -808,6 +861,7 @@ async function getStats(siteId, startDate, endDate) {
   };
 
   const dimensionsByType = groupByType(dimensions, 'dimension_type', 'dimension_value');
+  const cities = await withCityLocations(dimensionsByType.city || []);
   const utmsByType = groupByType(utms, 'utm_type', 'utm_value');
 
   // Build response (same format as before for compatibility)
@@ -854,7 +908,7 @@ async function getStats(siteId, startDate, endDate) {
     operatingSystems: dimensionsByType.os || [],
     countriesList: dimensionsByType.country || [],
     regions: dimensionsByType.region || [],
-    cities: dimensionsByType.city || [],
+    cities,
     // UTM
     utm: {
       sources: utmsByType.source || [],

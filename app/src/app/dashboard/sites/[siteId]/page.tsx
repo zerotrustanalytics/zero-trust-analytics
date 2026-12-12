@@ -12,6 +12,11 @@ import { buildTrafficSources } from '@/lib/traffic-sources'
 import { chart } from '@/lib/chart-theme'
 import { LiveNow, SiteRecordsCard, type LiveData } from '@/components/dashboard/LiveNow'
 import { cityName, countryFlag, countryName } from '@/lib/countries'
+import dynamic from 'next/dynamic'
+
+// The map bundles world outlines (~100 KB); load it only with the Locations card.
+const SHOW_MAP_KEY = 'zta:locations-map' // remembered per browser, not per site
+const WorldMap = dynamic(() => import('@/components/dashboard/WorldMap').then(m => m.WorldMap), { ssr: false })
 
 // Types
 interface Summary {
@@ -37,6 +42,9 @@ interface DataItem {
   duration?: number
   exitRate?: number
   exits?: number
+  // Cities only: map position (rounded), when known
+  lat?: number
+  lon?: number
 }
 
 interface UTMData {
@@ -557,6 +565,15 @@ export default function SiteDetailsPage() {
   const [drilldownSource, setDrilldownSource] = useState<string | null>(null)
   const [locationTab, setLocationTab] = useState<'countries' | 'regions' | 'cities'>('countries')
   const [locationsShowAll, setLocationsShowAll] = useState(false)
+  const [showMap, setShowMap] = useState(true)
+  // Read after mount: the server render can't see localStorage.
+  useEffect(() => {
+    if (localStorage.getItem(SHOW_MAP_KEY) === 'hidden') setShowMap(false) // eslint-disable-line react-hooks/set-state-in-effect
+  }, [])
+  const toggleMap = () => setShowMap(shown => {
+    localStorage.setItem(SHOW_MAP_KEY, shown ? 'hidden' : 'shown')
+    return !shown
+  })
   const [sourcesShowAll, setSourcesShowAll] = useState(false)
   const [techTab, setTechTab] = useState<'browsers' | 'os' | 'devices'>('browsers')
   const [annotations, setAnnotations] = useState<Array<{ id: string; title: string; date: string; category: string }>>([])
@@ -1172,7 +1189,25 @@ export default function SiteDetailsPage() {
               {tab.charAt(0).toUpperCase() + tab.slice(1)}
             </button>
           ))}
+          {locationTab !== 'regions' && (
+            <label className="ml-auto mb-2 inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              Map
+              <button
+                type="button"
+                role="switch"
+                aria-checked={showMap}
+                aria-label="Show map"
+                onClick={toggleMap}
+                className={`relative h-4 w-7 rounded-full transition ${showMap ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'}`}
+              >
+                <span className={`absolute top-0.5 h-3 w-3 rounded-full bg-white transition-all ${showMap ? 'left-3.5' : 'left-0.5'}`} />
+              </button>
+            </label>
+          )}
         </div>
+        {showMap && locationTab !== 'regions' && locationRows.length > 0 && (
+          <WorldMap mode={locationTab} countries={stats?.countriesList || []} cities={stats?.cities || []} />
+        )}
         <table className="w-full text-sm">
           <thead>
             <tr className="text-xs text-muted-foreground border-b border-gray-100 dark:border-gray-700">

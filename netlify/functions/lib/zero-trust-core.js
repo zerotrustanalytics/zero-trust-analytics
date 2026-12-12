@@ -86,15 +86,40 @@ function parseContext(userAgent) {
  * Uses edge-provided geo, never does IP lookup
  *
  * @param {object} headers - Request headers
- * @returns {object} - { country, region, regionCode, city }
+ * @returns {object} - { country, region, regionCode, city, latitude, longitude }
  */
 function parseGeo(headers) {
   return {
     country: headers['x-country'] || headers['cf-ipcountry'] || 'unknown',
     region: headers['x-nf-client-connection-region'] || headers['cf-region'] || 'unknown',
     regionCode: headers['x-region-code'] || headers['cf-region-code'] || '',
-    city: headers['x-city'] || headers['cf-ipcity'] || ''
+    city: headers['x-city'] || headers['cf-ipcity'] || '',
+    latitude: coordinate(headers['x-latitude'] || headers['cf-iplatitude'], 90),
+    longitude: coordinate(headers['x-longitude'] || headers['cf-iplongitude'], 180)
   };
+}
+
+// One decimal place (~11 km): enough to place a city on a world map, too
+// coarse to point at anyone.
+const COORDINATE_PRECISION = 10;
+
+function coordinate(value, limit) {
+  const n = Number.parseFloat(value);
+  if (!Number.isFinite(n) || Math.abs(n) > limit) return null;
+  return Math.round(n * COORDINATE_PRECISION) / COORDINATE_PRECISION;
+}
+
+/**
+ * Where a city label sits on the map, or null. Stored per city (not per
+ * visit) in city_locations, so it says nothing about who visited.
+ *
+ * @param {object} geo - parseGeo() result
+ * @returns {{label: string, lat: number, lon: number} | null}
+ */
+function cityPoint(geo) {
+  const label = cityLabel(geo);
+  if (!label || geo.latitude === null || geo.longitude === null) return null;
+  return { label, lat: geo.latitude, lon: geo.longitude };
 }
 
 // Region codes worth showing next to a city ("CA", "ON", "ENG"); numeric
@@ -157,7 +182,9 @@ function createZTRecord({
     context_country: geo.country,
     context_region: geo.region,
     meta_is_bounce: meta.isBounce ? 1 : 0,
-    meta_duration: meta.duration || 0
+    meta_duration: meta.duration || 0,
+    // Not a pageviews column: ingestEvents files it under city_locations.
+    city_point: cityPoint(geo)
   };
 }
 
@@ -233,6 +260,7 @@ export {
   parseContext,
   parseGeo,
   cityLabel,
+  cityPoint,
   createZTRecord,
   scrubPII,
   originMatchesDomain,

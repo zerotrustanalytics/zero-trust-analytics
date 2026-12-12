@@ -176,6 +176,8 @@ function netlifyToExpress(netlifyFunction) {
             name: req.headers['cf-region'] || '',
           },
           city: req.headers['cf-ipcity'] || '',
+          latitude: req.headers['cf-iplatitude'] || '',
+          longitude: req.headers['cf-iplongitude'] || '',
         },
       };
 
