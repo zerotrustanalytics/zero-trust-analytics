@@ -171,7 +171,9 @@ function netlifyToExpress(netlifyFunction) {
         ip: clientIp(req),
         geo: {
           country: { code: req.headers['cf-ipcountry'] || '' },
-          subdivision: { code: req.headers['cf-region-code'] || req.headers['cf-region'] || '' },
+          // Prefer the full name ("California"): bare subdivision codes
+          // collide across countries and read poorly in the Regions table.
+          subdivision: { code: req.headers['cf-region'] || req.headers['cf-region-code'] || '' },
           city: req.headers['cf-ipcity'] || '',
         },
       };
