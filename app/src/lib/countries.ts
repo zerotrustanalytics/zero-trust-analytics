@@ -18,6 +18,22 @@ export function countryName(code: string | null | undefined): string {
   }
 }
 
+// Short forms people expect after a city; everything else uses the full name.
+const SHORT_COUNTRY: Record<string, string> = { US: 'USA', GB: 'UK', AE: 'UAE' }
+
+/**
+ * A stored city label ("Rocklin, CA, US") for display ("Rocklin, CA, USA"):
+ * the trailing country code becomes a name. Older bare city names pass through.
+ */
+export function cityName(label: string | null | undefined): string {
+  if (!label) return 'Unknown'
+  const parts = label.split(', ')
+  const last = parts[parts.length - 1]
+  if (parts.length < 2 || !CODE.test(last)) return label
+  parts[parts.length - 1] = SHORT_COUNTRY[last.toUpperCase()] || countryName(last)
+  return parts.join(', ')
+}
+
 /** The flag emoji for a country code ('' when it isn't one). */
 export function countryFlag(code: string | null | undefined): string {
   if (!code || !CODE.test(code)) return ''

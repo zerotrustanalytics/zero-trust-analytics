@@ -322,7 +322,9 @@ async function handleBatch(req, context, origin, siteId, events, logger, clientS
   // Note: Removed external ip-api.com lookup to reduce latency
   const headers = {
     'x-country': context.geo?.country?.code || '',
-    'x-nf-client-connection-region': context.geo?.subdivision?.code || '',
+    // Full region name ("California"): bare codes collide across countries.
+    'x-nf-client-connection-region': context.geo?.subdivision?.name || context.geo?.subdivision?.code || '',
+    'x-region-code': context.geo?.subdivision?.code || '',
     'x-city': context.geo?.city || ''
   };
 

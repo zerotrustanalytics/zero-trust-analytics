@@ -11,7 +11,7 @@ import { ShareModal } from '@/components/dashboard/ShareModal'
 import { buildTrafficSources } from '@/lib/traffic-sources'
 import { chart } from '@/lib/chart-theme'
 import { LiveNow, SiteRecordsCard, type LiveData } from '@/components/dashboard/LiveNow'
-import { countryFlag, countryName } from '@/lib/countries'
+import { cityName, countryFlag, countryName } from '@/lib/countries'
 
 // Types
 interface Summary {
@@ -1190,7 +1190,7 @@ export default function SiteDetailsPage() {
                       <span className="w-5 text-center" aria-hidden="true">{countryFlag(item.name)}</span>
                       <span>{countryName(item.name)}</span>
                     </span>
-                  ) : (item.name || 'Unknown')}
+                  ) : locationTab === 'cities' ? cityName(item.name) : (item.name || 'Unknown')}
                 </td>
                 <td className="py-2 text-right">{item.visitors.toLocaleString()}</td>
                 <td className="py-2 text-right text-muted-foreground">

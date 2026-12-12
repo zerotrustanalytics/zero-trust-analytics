@@ -86,14 +86,36 @@ function parseContext(userAgent) {
  * Uses edge-provided geo, never does IP lookup
  *
  * @param {object} headers - Request headers
- * @returns {object} - { country, region, city }
+ * @returns {object} - { country, region, regionCode, city }
  */
 function parseGeo(headers) {
   return {
     country: headers['x-country'] || headers['cf-ipcountry'] || 'unknown',
     region: headers['x-nf-client-connection-region'] || headers['cf-region'] || 'unknown',
+    regionCode: headers['x-region-code'] || headers['cf-region-code'] || '',
     city: headers['x-city'] || headers['cf-ipcity'] || ''
   };
+}
+
+// Region codes worth showing next to a city ("CA", "ON", "ENG"); numeric
+// subdivision codes ("13" = Tokyo) read worse than the region's name.
+const READABLE_REGION_CODE = /^[A-Z]{1,3}$/;
+const COUNTRY_CODE = /^[A-Z]{2}$/;
+
+/**
+ * A city's label for the Cities table: "Rocklin, CA, US". Bare city names
+ * are ambiguous (Portland, OR vs ME), so the region and country go with it.
+ *
+ * @param {object} geo - parseGeo() result
+ * @returns {string} - '' when the city is unknown
+ */
+function cityLabel({ city, region, regionCode, country } = {}) {
+  if (!city) return '';
+  const regionPart = READABLE_REGION_CODE.test(regionCode || '')
+    ? regionCode
+    : (region && region !== 'unknown' && region !== city ? region : '');
+  const countryPart = COUNTRY_CODE.test(country || '') ? country : '';
+  return [city, regionPart, countryPart].filter(Boolean).join(', ');
 }
 
 /**
@@ -119,7 +141,7 @@ function createZTRecord({
   // Add city to payload for city-level analytics (not stored as separate column)
   const enrichedPayload = {
     ...payload,
-    city: geo.city || ''
+    city: cityLabel(geo)
   };
 
   return {
@@ -210,6 +232,7 @@ export {
   createSessionHash,
   parseContext,
   parseGeo,
+  cityLabel,
   createZTRecord,
   scrubPII,
   originMatchesDomain,
